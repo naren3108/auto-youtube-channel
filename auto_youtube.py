@@ -1,8 +1,9 @@
-# auto_youtube.py - Long-form YouTube automation with live trend search (YT_API_KEY)
+# auto_youtube.py - Long-form YouTube automation with live trend search + Gemini 503 fallback
 import os
 import re
 import html
 import json
+import time
 import random
 import asyncio
 import textwrap
@@ -165,6 +166,73 @@ def fetch_trending_titles(badge, used_titles, video_duration="medium"):
         print(f"Trend lookup skipped ({e}) - falling back to evergreen.")
         return [], query
 
+MODEL_FALLBACKS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+]
+RETRY_PASSES = 2
+RETRY_PASS_DELAY_SECONDS = 20
+MODEL_SWITCH_DELAY_SECONDS = 3
+
+def _parse_json_response(raw_text):
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text).strip()
+    return json.loads(text)
+
+def _is_retryable_gemini_error(err):
+    code = getattr(err, "code", None)
+    if code in (401, 403):
+        return False
+    if code in (404, 408, 429, 500, 502, 503, 504):
+        return True
+    msg = str(err).lower()
+    retry_tokens = (
+        "503", "unavailable", "high demand", "overloaded",
+        "429", "resource_exhausted", "quota", "rate limit",
+        "500", "502", "504", "404", "not found", "temporarily", "timed out"
+    )
+    return any(tok in msg for tok in retry_tokens)
+
+def generate_json_with_fallback(client, prompt, required_keys, non_empty_key=None):
+    last_error = None
+    for attempt in range(1, RETRY_PASSES + 1):
+        for idx, model_name in enumerate(MODEL_FALLBACKS):
+            try:
+                print(f"Generating script with {model_name} (pass {attempt}/{RETRY_PASSES})...")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"}
+                )
+                data = _parse_json_response(response.text)
+                if not isinstance(data, dict):
+                    raise ValueError("Model returned non-object JSON.")
+                missing = [k for k in required_keys if k not in data]
+                if missing:
+                    raise ValueError(f"Missing keys in JSON response: {missing}")
+                if non_empty_key and not str(data.get(non_empty_key, "")).strip():
+                    raise ValueError(f"Empty '{non_empty_key}' in JSON response.")
+                print(f"Script generated successfully with {model_name}.")
+                return data
+            except (json.JSONDecodeError, ValueError) as e:
+                last_error = e
+                print(f"{model_name} returned invalid JSON/payload ({e}); trying next model...")
+            except Exception as e:
+                last_error = e
+                if not _is_retryable_gemini_error(e):
+                    raise
+                print(f"{model_name} unavailable ({e}); trying next model...")
+            if idx < len(MODEL_FALLBACKS) - 1:
+                time.sleep(MODEL_SWITCH_DELAY_SECONDS)
+        if attempt < RETRY_PASSES:
+            print(f"All Gemini models busy; waiting {RETRY_PASS_DELAY_SECONDS}s before retry pass {attempt + 1}...")
+            time.sleep(RETRY_PASS_DELAY_SECONDS)
+    raise RuntimeError(f"All Gemini fallback models failed after {RETRY_PASSES} passes. Last error: {last_error}")
+
 def generate_script_and_metadata(used_topics):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     badge, category_desc = random.choice(HIGH_RPM_CATEGORIES)
@@ -201,12 +269,12 @@ def generate_script_and_metadata(used_topics):
     - "tags": list of 10 high-search-volume tags
     - "script": a 1,350-word spoken narration script in plain text. Start with a strong 15-second hook, break into clear numbered points with practical real-world examples, and end with a call to subscribe. No stage directions, no markdown, no bullet symbols.
     """
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={"response_mime_type": "application/json"}
+    data = generate_json_with_fallback(
+        client,
+        prompt,
+        required_keys=("title", "thumb_text", "description", "tags", "script"),
+        non_empty_key="script"
     )
-    data = json.loads(response.text)
     data["badge"] = badge
     return data
 
