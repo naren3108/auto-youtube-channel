@@ -1,8 +1,12 @@
+# auto_youtube.py - Long-form YouTube automation with live trend search (YT_API_KEY)
 import os
+import re
+import html
 import json
 import random
 import asyncio
 import textwrap
+from datetime import datetime, timedelta, timezone
 import edge_tts
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
@@ -13,6 +17,14 @@ from googleapiclient.http import MediaFileUpload
 
 HISTORY_FILE = "used_topics.json"
 
+# Long-form only (auto_shorts.py handles Shorts separately)
+UPLOAD_LONG_VIDEO = True
+UPLOAD_SHORT = False
+
+# Live trend settings (uses optional YT_API_KEY secret; falls back to evergreen if unset)
+USE_TRENDS_RATIO = 0.75   # 75% trending angles, 25% evergreen topics
+TREND_LOOKBACK_DAYS = 7   # Look at top-viewed videos published in the last 7 days
+
 HIGH_RPM_CATEGORIES = [
     ("AI & TECH", "Free AI tools, automation workflows, and prompt engineering that save time or make money"),
     ("FINANCE", "Personal finance, tax-saving strategies, credit scores, and escaping paycheck-to-paycheck living"),
@@ -20,6 +32,39 @@ HIGH_RPM_CATEGORIES = [
     ("BUSINESS", "Low-cost online side hustles, digital products, and scalable passive income ideas"),
     ("PRODUCTIVITY", "High-income skills, career growth hacks, and time-management systems for professionals")
 ]
+
+TRENDING_QUERIES = {
+    "AI & TECH": [
+        "free AI tools",
+        "AI automation workflow",
+        "new AI app update",
+        "ChatGPT Gemini tips"
+    ],
+    "FINANCE": [
+        "personal finance tips",
+        "tax saving strategy",
+        "credit score tips",
+        "money saving rules"
+    ],
+    "INVESTING": [
+        "index fund investing",
+        "dividend investing",
+        "stock market beginner",
+        "wealth building strategy"
+    ],
+    "BUSINESS": [
+        "AI side hustle",
+        "online business ideas",
+        "passive income ideas",
+        "digital products business"
+    ],
+    "PRODUCTIVITY": [
+        "productivity system",
+        "high income skills",
+        "time management tips",
+        "career growth strategy"
+    ]
+}
 
 VOICE = "en-US-AndrewNeural"
 
@@ -34,7 +79,8 @@ def load_used_topics():
     if os.path.exists(HISTORY_FILE):
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
             try:
-                return json.load(f)
+                data = json.load(f)
+                return data if isinstance(data, list) else []
             except json.JSONDecodeError:
                 return []
     return []
@@ -45,15 +91,103 @@ def save_used_topic(title):
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
         json.dump(topics, f, indent=2)
 
+def is_too_similar(candidate, used_titles):
+    cand_words = set(re.findall(r"[a-z0-9]+", candidate.lower())) - {
+        "the", "and", "for", "with", "how", "what", "why", "your", "this", "that",
+        "from", "into", "free", "best", "top", "new", "tips", "guide", "you", "can"
+    }
+    if not cand_words:
+        return False
+    for old in used_titles[-100:]:
+        old_words = set(re.findall(r"[a-z0-9]+", old.lower())) - {
+            "the", "and", "for", "with", "how", "what", "why", "your", "this", "that",
+            "from", "into", "free", "best", "top", "new", "tips", "guide", "you", "can"
+        }
+        if not old_words:
+            continue
+        overlap = len(cand_words & old_words) / min(len(cand_words), len(old_words))
+        if overlap >= 0.7:
+            return True
+    return False
+
+def fetch_trending_titles(badge, used_titles, video_duration="medium"):
+    api_key = os.environ.get("YT_API_KEY", "").strip()
+    if not api_key:
+        print("YT_API_KEY not found - falling back to evergreen topic generation.")
+        return [], None
+
+    if random.random() > USE_TRENDS_RATIO:
+        print("Scheduled evergreen run (mixing evergreen with trends).")
+        return [], None
+
+    query = random.choice(TRENDING_QUERIES[badge])
+    published_after = (datetime.now(timezone.utc) - timedelta(days=TREND_LOOKBACK_DAYS)).strftime("%Y-%m-%dT00:00:00Z")
+
+    try:
+        yt_public = build("youtube", "v3", developerKey=api_key)
+        search_resp = yt_public.search().list(
+            part="snippet",
+            q=query,
+            type="video",
+            order="viewCount",
+            publishedAfter=published_after,
+            relevanceLanguage="en",
+            videoDuration=video_duration,
+            maxResults=12
+        ).execute()
+
+        video_ids = [
+            item["id"]["videoId"]
+            for item in search_resp.get("items", [])
+            if item.get("id", {}).get("videoId")
+        ]
+        if not video_ids:
+            print(f"No recent trend hits for '{query}' - falling back to evergreen.")
+            return [], query
+
+        stats_resp = yt_public.videos().list(
+            part="snippet,statistics",
+            id=",".join(video_ids)
+        ).execute()
+
+        items = []
+        for v in stats_resp.get("items", []):
+            title = html.unescape(v.get("snippet", {}).get("title", "")).strip()
+            views = int(v.get("statistics", {}).get("viewCount", 0) or 0)
+            if title and not is_too_similar(title, used_titles):
+                items.append((views, title))
+
+        items.sort(key=lambda x: x[0], reverse=True)
+        top = [f"- {t} ({v:,} views)" for v, t in items[:8]]
+        print(f"Found {len(top)} live trending references for '{query}' ({badge}).")
+        return top, query
+    except Exception as e:
+        print(f"Trend lookup skipped ({e}) - falling back to evergreen.")
+        return [], query
+
 def generate_script_and_metadata(used_topics):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     badge, category_desc = random.choice(HIGH_RPM_CATEGORIES)
     seed = random.randint(1000, 99999)
 
     avoid_list = "\n".join(f"- {t}" for t in used_topics[-100:]) if used_topics else "None yet."
+    trend_lines, trend_query = fetch_trending_titles(badge, used_topics, video_duration="medium")
+
+    if trend_lines:
+        trend_block = (
+            f"LIVE YOUTUBE TRENDING VIDEOS (past {TREND_LOOKBACK_DAYS} days for '{trend_query}'):\n"
+            + "\n".join(trend_lines)
+            + "\n\nPick ONE high-interest theme or viewer problem behind these top-viewed videos and craft a completely ORIGINAL, "
+            "practical 8-to-9 minute explainer video targeting the same audience demand. Do NOT copy any title word-for-word "
+            "and do NOT invent unverified breaking news, prices, or release dates."
+        )
+    else:
+        trend_block = (
+            f"Invent a completely NEW, specific, evergreen high-search-volume YouTube explainer video topic in this category: {category_desc}."
+        )
 
     prompt = f"""
-    Invent a completely NEW, specific, high-search-volume YouTube explainer video topic in this category: {category_desc}.
+    {trend_block}
     (Randomness seed: {seed})
 
     STRICT RULE - Do NOT repeat, reword, or closely overlap with any of these previously published video titles:
@@ -76,8 +210,8 @@ def generate_script_and_metadata(used_topics):
     data["badge"] = badge
     return data
 
-async def generate_voiceover(text, output_path="voice.mp3"):
-    communicate = edge_tts.Communicate(text, VOICE, rate="+2%")
+async def generate_voiceover(text, output_path="voice.mp3", rate="+2%"):
+    communicate = edge_tts.Communicate(text, VOICE, rate=rate)
     await communicate.save(output_path)
 
 def get_font(size, bold=False):
@@ -128,17 +262,31 @@ def create_slides(title, script, palette):
         path = f"slide_{i}.png"
         img.save(path)
         slide_paths.append(path)
-    return slide_paths
+    return slide_paths, chunks
 
-def assemble_video(slide_paths, audio_path="voice.mp3", output_path="final_video.mp4"):
+def assemble_video(slide_paths, chunks, audio_path, output_path, temp_audio):
     audio = AudioFileClip(audio_path)
-    duration_per_slide = audio.duration / max(len(slide_paths), 1)
-    clips = [ImageClip(p).set_duration(duration_per_slide) for p in slide_paths]
+    total_chars = sum(max(len(c), 1) for c in chunks)
+    clips = []
+    for path, chunk in zip(slide_paths, chunks):
+        dur = audio.duration * (max(len(chunk), 1) / total_chars)
+        clips.append(ImageClip(path).set_duration(dur))
     final_video = concatenate_videoclips(clips, method="compose").set_audio(audio)
-    final_video.write_videofile(output_path, fps=24, codec="libx264", audio_codec="aac", threads=4)
-    return output_path
+    final_video.write_videofile(
+        output_path,
+        fps=24,
+        codec="libx264",
+        audio_codec="aac",
+        temp_audiofile=temp_audio,
+        remove_temp=True,
+        threads=4
+    )
+    final_duration = audio.duration
+    final_video.close()
+    audio.close()
+    return output_path, final_duration
 
-def upload_to_youtube(video_path, thumb_path, meta):
+def build_youtube_client():
     creds = Credentials(
         token=None,
         refresh_token=os.environ["YT_REFRESH_TOKEN"],
@@ -147,13 +295,14 @@ def upload_to_youtube(video_path, thumb_path, meta):
         client_secret=os.environ["YT_CLIENT_SECRET"],
         scopes=["https://www.googleapis.com/auth/youtube.upload"]
     )
-    youtube = build("youtube", "v3", credentials=creds)
+    return build("youtube", "v3", credentials=creds)
 
+def upload_video(youtube, video_path, title, description, tags, thumb_path=None):
     body = {
         "snippet": {
-            "title": meta["title"],
-            "description": meta["description"],
-            "tags": meta["tags"],
+            "title": title[:100],
+            "description": description,
+            "tags": tags,
             "categoryId": "28"
         },
         "status": {
@@ -167,20 +316,35 @@ def upload_to_youtube(video_path, thumb_path, meta):
     video_id = response["id"]
     print(f"Uploaded Video ID: {video_id}")
 
-    youtube.thumbnails().set(
-        videoId=video_id,
-        media_body=MediaFileUpload(thumb_path)
-    ).execute()
-    print("Custom thumbnail uploaded successfully.")
+    if thumb_path:
+        youtube.thumbnails().set(
+            videoId=video_id,
+            media_body=MediaFileUpload(thumb_path)
+        ).execute()
+        print("Custom thumbnail uploaded successfully.")
+    return video_id
 
 if __name__ == "__main__":
     used_topics = load_used_topics()
     palette = random.choice(PALETTES)
     meta = generate_script_and_metadata(used_topics)
-    asyncio.run(generate_voiceover(meta["script"]))
-    thumb_file = create_thumbnail(meta["thumb_text"], meta["badge"], palette)
-    slides = create_slides(meta["title"], meta["script"], palette)
-    video_file = assemble_video(slides)
-    upload_to_youtube(video_file, thumb_file, meta)
-    save_used_topic(meta["title"])
-    print(f"Saved '{meta['title']}' to {HISTORY_FILE}")
+    youtube = build_youtube_client()
+
+    if UPLOAD_LONG_VIDEO and meta.get("script"):
+        asyncio.run(generate_voiceover(meta["script"], output_path="voice.mp3", rate="+2%"))
+        thumb_file = create_thumbnail(meta["thumb_text"], meta["badge"], palette)
+        slides, long_chunks = create_slides(meta["title"], meta["script"], palette)
+        video_file, long_dur = assemble_video(
+            slides, long_chunks, "voice.mp3", "final_video.mp4", "temp_long.m4a"
+        )
+        print(f"Long video rendered ({long_dur:.1f}s).")
+        upload_video(
+            youtube,
+            video_file,
+            meta["title"],
+            meta["description"],
+            meta["tags"],
+            thumb_path=thumb_file
+        )
+        save_used_topic(meta["title"])
+        print(f"Saved '{meta['title']}' to {HISTORY_FILE}")
