@@ -24,9 +24,9 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg & Dependencies
+      - name: Install FFmpeg, Hindi Fonts & Dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
+          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core libfribidi0
           pip install -r requirements.txt
 
       - name: Run Shorts Automation
