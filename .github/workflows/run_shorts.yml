@@ -2,7 +2,8 @@ name: Auto YouTube Shorts
 
 on:
   schedule:
-    - cron: "17 2,6,10,14 * * *"
+    - cron: "17 6,16 * * *"
+
   workflow_dispatch:
 
 permissions:
