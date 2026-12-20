@@ -1,18 +1,23 @@
-# auto_youtube.py - Long-form YouTube automation with trend search, Gemini fallback & TTS retries
+# auto_youtube.py - Long-form YouTube automation: Motion Graphics + Pollinations AI + Trends + Fallbacks
 import os
 import re
 import html
 import json
 import time
+import math
 import random
 import asyncio
 import textwrap
 import subprocess
+import urllib.parse
+import urllib.request
+import urllib.error
 from datetime import datetime, timedelta, timezone
+
 import edge_tts
-from PIL import Image, ImageDraw, ImageFont
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
 from google import genai
-from moviepy.editor import ImageClip, AudioFileClip, concatenate_videoclips
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
@@ -27,6 +32,19 @@ UPLOAD_SHORT = False
 USE_TRENDS_RATIO = 0.75   # 75% trending angles, 25% evergreen topics
 TREND_LOOKBACK_DAYS = 7   # Look at top-viewed videos published in the last 7 days
 
+# Option 3: Free Pollinations Classic AI images (no API key required)
+ENABLE_POLLINATIONS = True
+POLLINATIONS_MAX_IMAGES = 3         # 1 hero/thumbnail + up to 2 chapter scenes
+POLLINATIONS_COOLDOWN_SECONDS = 48  # Respect 1 image per 45s per IP Classic limit
+POLLINATIONS_TIMEOUT_SECONDS = 55
+POLLINATIONS_CROP_MARGIN = 0.07     # Trim 7% outer margin to drop any corner logo badge
+
+# Video rendering dimensions (FFmpeg-powered for smooth animation & low CPU usage)
+VIDEO_W, VIDEO_H = 1280, 720
+BG_W, BG_H = 1600, 900              # 1.25x supersampled canvas for smooth zoompan
+FPS = 24
+MAX_SCENES = 44
+
 HIGH_RPM_CATEGORIES = [
     ("AI & TECH", "Free AI tools, automation workflows, and prompt engineering that save time or make money"),
     ("FINANCE", "Personal finance, tax-saving strategies, credit scores, and escaping paycheck-to-paycheck living"),
@@ -36,35 +54,38 @@ HIGH_RPM_CATEGORIES = [
 ]
 
 TRENDING_QUERIES = {
+    "AI & TECH": ["free AI tools", "AI automation workflow", "new AI app update", "ChatGPT Gemini tips"],
+    "FINANCE": ["personal finance tips", "tax saving strategy", "credit score tips", "money saving rules"],
+    "INVESTING": ["index fund investing", "dividend investing", "stock market beginner", "wealth building strategy"],
+    "BUSINESS": ["AI side hustle", "online business ideas", "passive income ideas", "digital products business"],
+    "PRODUCTIVITY": ["productivity system", "high income skills", "time management tips", "career growth strategy"]
+}
+
+DEFAULT_VISUAL_THEMES = {
     "AI & TECH": [
-        "free AI tools",
-        "AI automation workflow",
-        "new AI app update",
-        "ChatGPT Gemini tips"
+        "futuristic glowing neural network laptop desk dark blue neon studio lighting photorealistic no text",
+        "minimalist holographic circuit paths glowing cyan dark workspace cinematic lighting no text",
+        "modern developer workstation glowing monitors night bokeh depth of field no text",
     ],
     "FINANCE": [
-        "personal finance tips",
-        "tax saving strategy",
-        "credit score tips",
-        "money saving rules"
+        "modern dark desk brass coin stacks sleek laptop emerald glow moody cinematic photography no text",
+        "glass financial district skyscrapers blue hour dusk dramatic reflection aerial photography no text",
+        "minimalist leather wallet notebook calculator warm spotlight dark slate desk editorial photo no text",
     ],
     "INVESTING": [
-        "index fund investing",
-        "dividend investing",
-        "stock market beginner",
-        "wealth building strategy"
+        "abstract glowing golden upward light waves dark obsidian backdrop macro cinematic render no text",
+        "glass hourglass filled with glowing gold dust dark moody studio lighting photorealistic no text",
+        "modern glass office overlooking city skyline sunrise warm golden light minimalist photography no text",
     ],
     "BUSINESS": [
-        "AI side hustle",
-        "online business ideas",
-        "passive income ideas",
-        "digital products business"
+        "sleek minimalist home office warm desk lamp coffee laptop dusk creative studio photography no text",
+        "futuristic glowing global network nodes dark indigo backdrop cinematic 3d render no text",
+        "entrepreneur dark studio workspace two monitors soft amber lighting architectural photo no text",
     ],
     "PRODUCTIVITY": [
-        "productivity system",
-        "high income skills",
-        "time management tips",
-        "career growth strategy"
+        "calm minimalist wooden desk sleek notebook mechanical keyboard warm sunrise light dark room no text",
+        "modern architectural library soft golden shafts of light dramatic depth photorealistic no text",
+        "minimalist dark desk geometric clock lamp warm dramatic lighting editorial photography no text",
     ]
 }
 
@@ -79,10 +100,10 @@ TTS_CHUNK_RETRIES = 2
 TTS_CHUNK_DELAY = 0.6
 
 PALETTES = [
-    {"bg": (15, 23, 42), "bar": (30, 41, 59), "accent": (56, 189, 248)},
-    {"bg": (17, 24, 39), "bar": (31, 41, 55), "accent": (52, 211, 153)},
-    {"bg": (24, 24, 27), "bar": (39, 39, 42), "accent": (251, 191, 36)},
-    {"bg": (23, 20, 35), "bar": (40, 34, 60), "accent": (167, 139, 250)},
+    {"bg1": (9, 17, 36), "bg2": (18, 38, 68), "panel": (14, 24, 46), "accent": (56, 189, 248), "accent2": (14, 165, 233), "hex": "0x38bdf8"},
+    {"bg1": (8, 24, 26), "bg2": (14, 48, 44), "panel": (12, 30, 32), "accent": (52, 211, 153), "accent2": (16, 185, 129), "hex": "0x34d399"},
+    {"bg1": (20, 18, 16), "bg2": (44, 34, 20), "panel": (28, 24, 20), "accent": (251, 191, 36), "accent2": (245, 158, 11), "hex": "0xfbbf24"},
+    {"bg1": (18, 14, 32), "bg2": (40, 26, 68), "panel": (25, 19, 44), "accent": (167, 139, 250), "accent2": (139, 92, 246), "hex": "0xa78bfa"},
 ]
 
 def load_used_topics():
@@ -102,21 +123,16 @@ def save_used_topic(title):
         json.dump(topics, f, indent=2)
 
 def is_too_similar(candidate, used_titles):
-    cand_words = set(re.findall(r"[a-z0-9]+", candidate.lower())) - {
-        "the", "and", "for", "with", "how", "what", "why", "your", "this", "that",
-        "from", "into", "free", "best", "top", "new", "tips", "guide", "you", "can"
-    }
+    stop = {"the", "and", "for", "with", "how", "what", "why", "your", "this", "that",
+            "from", "into", "free", "best", "top", "new", "tips", "guide", "you", "can"}
+    cand_words = set(re.findall(r"[a-z0-9]+", candidate.lower())) - stop
     if not cand_words:
         return False
     for old in used_titles[-100:]:
-        old_words = set(re.findall(r"[a-z0-9]+", old.lower())) - {
-            "the", "and", "for", "with", "how", "what", "why", "your", "this", "that",
-            "from", "into", "free", "best", "top", "new", "tips", "guide", "you", "can"
-        }
+        old_words = set(re.findall(r"[a-z0-9]+", old.lower())) - stop
         if not old_words:
             continue
-        overlap = len(cand_words & old_words) / min(len(cand_words), len(old_words))
-        if overlap >= 0.7:
+        if len(cand_words & old_words) / min(len(cand_words), len(old_words)) >= 0.7:
             return True
     return False
 
@@ -125,48 +141,30 @@ def fetch_trending_titles(badge, used_titles, video_duration="medium"):
     if not api_key:
         print("YT_API_KEY not found - falling back to evergreen topic generation.")
         return [], None
-
     if random.random() > USE_TRENDS_RATIO:
         print("Scheduled evergreen run (mixing evergreen with trends).")
         return [], None
 
     query = random.choice(TRENDING_QUERIES[badge])
     published_after = (datetime.now(timezone.utc) - timedelta(days=TREND_LOOKBACK_DAYS)).strftime("%Y-%m-%dT00:00:00Z")
-
     try:
         yt_public = build("youtube", "v3", developerKey=api_key)
         search_resp = yt_public.search().list(
-            part="snippet",
-            q=query,
-            type="video",
-            order="viewCount",
-            publishedAfter=published_after,
-            relevanceLanguage="en",
-            videoDuration=video_duration,
-            maxResults=12
+            part="snippet", q=query, type="video", order="viewCount",
+            publishedAfter=published_after, relevanceLanguage="en",
+            videoDuration=video_duration, maxResults=12
         ).execute()
-
-        video_ids = [
-            item["id"]["videoId"]
-            for item in search_resp.get("items", [])
-            if item.get("id", {}).get("videoId")
-        ]
+        video_ids = [item["id"]["videoId"] for item in search_resp.get("items", []) if item.get("id", {}).get("videoId")]
         if not video_ids:
             print(f"No recent trend hits for '{query}' - falling back to evergreen.")
             return [], query
-
-        stats_resp = yt_public.videos().list(
-            part="snippet,statistics",
-            id=",".join(video_ids)
-        ).execute()
-
+        stats_resp = yt_public.videos().list(part="snippet,statistics", id=",".join(video_ids)).execute()
         items = []
         for v in stats_resp.get("items", []):
             title = html.unescape(v.get("snippet", {}).get("title", "")).strip()
             views = int(v.get("statistics", {}).get("viewCount", 0) or 0)
             if title and not is_too_similar(title, used_titles):
                 items.append((views, title))
-
         items.sort(key=lambda x: x[0], reverse=True)
         top = [f"- {t} ({v:,} views)" for v, t in items[:8]]
         print(f"Found {len(top)} live trending references for '{query}' ({badge}).")
@@ -259,9 +257,7 @@ def generate_script_and_metadata(used_topics):
             "and do NOT invent unverified breaking news, prices, or release dates."
         )
     else:
-        trend_block = (
-            f"Invent a completely NEW, specific, evergreen high-search-volume YouTube explainer video topic in this category: {category_desc}."
-        )
+        trend_block = f"Invent a completely NEW, specific, evergreen high-search-volume YouTube explainer video topic in this category: {category_desc}."
 
     prompt = f"""
     {trend_block}
@@ -276,16 +272,104 @@ def generate_script_and_metadata(used_topics):
     - "thumb_text": 3 to 4 punchy ALL-CAPS words for the thumbnail
     - "description": 4-line YouTube description explaining what viewers will learn, plus 5 relevant hashtags
     - "tags": list of 10 high-search-volume tags
+    - "image_prompts": list of 3 concise cinematic horizontal 16:9 image prompts (12 to 18 words each) representing distinct visual scenes for this topic. Describe moody dark-lit scenes, objects, workspaces, or abstract concepts with dramatic accent lighting. STRICTLY NO text, NO words, NO letters, NO numbers, NO watermarks, NO logos.
     - "script": a 1,350-word spoken narration script in plain text. Start with a strong 15-second hook, break into clear numbered points with practical real-world examples, and end with a call to subscribe. No stage directions, no markdown, no bullet symbols.
     """
     data = generate_json_with_fallback(
-        client,
-        prompt,
+        client, prompt,
         required_keys=("title", "thumb_text", "description", "tags", "script"),
         non_empty_key="script"
     )
     data["badge"] = badge
     return data
+
+# ---------------- Option 3: Pollinations Classic Free AI Images ----------------
+
+class PollinationsFetcher:
+    def __init__(self, enabled=ENABLE_POLLINATIONS, max_images=POLLINATIONS_MAX_IMAGES):
+        self.enabled = enabled
+        self.max_images = max_images
+        self.last_call_ts = 0.0
+        self.disabled_reason = None
+        self.fetched_count = 0
+
+    def fetch_image(self, prompt, out_path, width=768, height=432):
+        if not self.enabled or self.disabled_reason or self.fetched_count >= self.max_images:
+            return None
+        if self.last_call_ts > 0:
+            wait_sec = POLLINATIONS_COOLDOWN_SECONDS - (time.time() - self.last_call_ts)
+            if wait_sec > 0:
+                print(f"Waiting {wait_sec:.0f}s for Pollinations cooldown...")
+                time.sleep(wait_sec)
+
+        clean_prompt = re.sub(r"[^a-zA-Z0-9 ,.-]+", " ", (prompt or "")).strip()[:220]
+        if not clean_prompt:
+            return None
+        if "no text" not in clean_prompt.lower():
+            clean_prompt += ", cinematic moody lighting, no text, no watermark"
+
+        seed = random.randint(1000, 999999)
+        encoded = urllib.parse.quote(clean_prompt, safe="")
+        url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&nologo=true&seed={seed}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; AutoVideoStudio/1.0)",
+                "Accept": "image/jpeg,image/png,image/*,*/*;q=0.8",
+            },
+        )
+        self.last_call_ts = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=POLLINATIONS_TIMEOUT_SECONDS) as resp:
+                status = getattr(resp, "status", 200)
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                raw = resp.read()
+            if status != 200 or "image" not in ctype or len(raw) < 8000:
+                print(f"Pollinations unexpected response (status={status}, type={ctype}, bytes={len(raw)}).")
+                return None
+
+            tmp_path = out_path + ".raw"
+            with open(tmp_path, "wb") as f:
+                f.write(raw)
+            try:
+                with Image.open(tmp_path) as im:
+                    rgb = im.convert("RGB")
+                    if float(np.asarray(rgb, dtype=np.float32).std()) < 6.0:
+                        print("Pollinations returned a nearly blank image; skipping.")
+                        return None
+                    rgb.save(out_path, quality=95)
+            finally:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            self.fetched_count += 1
+            print(f"Fetched Pollinations AI image #{self.fetched_count}: {out_path} ({len(raw) // 1024} KB)")
+            return out_path
+        except urllib.error.HTTPError as e:
+            if e.code == 402:
+                self.disabled_reason = "HTTP 402 Payment Required"
+                print("Pollinations Classic returned HTTP 402; switching remaining scenes to Option 1 motion graphics.")
+            else:
+                print(f"Pollinations HTTP {e.code} ({e.reason}); using Option 1 motion graphics.")
+            return None
+        except Exception as e:
+            print(f"Pollinations fetch skipped ({e}); using Option 1 motion graphics.")
+            return None
+
+def prepare_visual_prompts(meta):
+    badge = meta.get("badge", "AI & TECH")
+    prompts = []
+    raw_list = meta.get("image_prompts")
+    if isinstance(raw_list, list):
+        for p in raw_list:
+            if isinstance(p, str) and len(p.strip()) >= 10:
+                prompts.append(p.strip())
+    for d in DEFAULT_VISUAL_THEMES.get(badge, DEFAULT_VISUAL_THEMES["AI & TECH"]):
+        if len(prompts) >= POLLINATIONS_MAX_IMAGES:
+            break
+        prompts.append(d)
+    return prompts[:POLLINATIONS_MAX_IMAGES]
+
+# ---------------- TTS Voiceover with Chunking & Fallback ----------------
 
 def _clean_tts_text(text):
     text = (text or "").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
@@ -293,37 +377,33 @@ def _clean_tts_text(text):
     text = text.replace("\u201c", '"').replace("\u201d", '"')
     text = text.replace("\u2014", " - ").replace("\u2013", " - ")
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    return re.sub(r"\s+", " ", text).strip()
 
 def _split_tts_chunks(text, max_chars=TTS_CHUNK_MAX_CHARS):
     cleaned = _clean_tts_text(text)
     if not cleaned:
         return []
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
-    chunks = []
-    current = ""
+    chunks, current = [], ""
     for sentence in sentences:
         if len(sentence) > max_chars:
             if current:
                 chunks.append(current)
                 current = ""
-            words = sentence.split()
             buf = ""
-            for w in words:
-                candidate = f"{buf} {w}".strip()
-                if len(candidate) <= max_chars:
-                    buf = candidate
+            for w in sentence.split():
+                cand = f"{buf} {w}".strip()
+                if len(cand) <= max_chars:
+                    buf = cand
                 else:
                     if buf:
                         chunks.append(buf)
                     buf = w
-            if buf:
-                current = buf
+            current = buf
             continue
-        candidate = f"{current} {sentence}".strip()
-        if len(candidate) <= max_chars:
-            current = candidate
+        cand = f"{current} {sentence}".strip()
+        if len(cand) <= max_chars:
+            current = cand
         else:
             if current:
                 chunks.append(current)
@@ -340,14 +420,12 @@ def _concat_mp3_files(part_paths, output_path):
     try:
         with open(concat_file, "w", encoding="utf-8") as f:
             for p in part_paths:
-                safe_path = os.path.abspath(p).replace("\\", "/").replace("'", "'\\''")
-                f.write(f"file '{safe_path}'\n")
+                safe_p = os.path.abspath(p).replace("\\", "/").replace("'", "'\\''")
+                f.write(f"file '{safe_p}'\n")
         try:
             subprocess.run(
-                [
-                    "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_file,
-                    "-ar", "24000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k", output_path
-                ],
+                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_file,
+                 "-ar", "24000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k", output_path],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
         except subprocess.CalledProcessError:
@@ -361,7 +439,7 @@ def _concat_mp3_files(part_paths, output_path):
 
 def _cleanup_files(paths):
     for p in paths:
-        if os.path.exists(p):
+        if p and os.path.exists(p):
             try:
                 os.remove(p)
             except OSError:
@@ -371,13 +449,10 @@ async def generate_voiceover(text, output_path="voice.mp3", rate="+2%"):
     chunks = _split_tts_chunks(text, max_chars=TTS_CHUNK_MAX_CHARS)
     if not chunks:
         raise ValueError("Cannot generate voiceover from empty script text.")
-
     stem = os.path.splitext(os.path.basename(output_path))[0]
     last_error = None
-
     for v_idx, voice in enumerate(VOICE_FALLBACKS):
-        part_paths = []
-        voice_failed = False
+        part_paths, voice_failed = [], False
         for c_idx, chunk in enumerate(chunks):
             part_path = f"{stem}_part_{c_idx}.mp3"
             chunk_ok = False
@@ -394,9 +469,7 @@ async def generate_voiceover(text, output_path="voice.mp3", rate="+2%"):
                 except Exception as e:
                     last_error = e
                     _cleanup_files([part_path])
-                    print(
-                        f"TTS {voice} chunk {c_idx + 1}/{len(chunks)} attempt {attempt}/{TTS_CHUNK_RETRIES} failed: {e}"
-                    )
+                    print(f"TTS {voice} chunk {c_idx + 1}/{len(chunks)} attempt {attempt}/{TTS_CHUNK_RETRIES} failed: {e}")
                     if attempt < TTS_CHUNK_RETRIES:
                         await asyncio.sleep(4 * attempt)
             if not chunk_ok:
@@ -405,7 +478,6 @@ async def generate_voiceover(text, output_path="voice.mp3", rate="+2%"):
             part_paths.append(part_path)
             if c_idx < len(chunks) - 1:
                 await asyncio.sleep(TTS_CHUNK_DELAY)
-
         if not voice_failed and len(part_paths) == len(chunks):
             try:
                 _concat_mp3_files(part_paths, output_path)
@@ -415,18 +487,14 @@ async def generate_voiceover(text, output_path="voice.mp3", rate="+2%"):
                 return
             finally:
                 _cleanup_files(part_paths)
-        else:
-            _cleanup_files(part_paths)
-            if v_idx < len(VOICE_FALLBACKS) - 1:
-                print(f"Switching TTS voice from {voice} to {VOICE_FALLBACKS[v_idx + 1]}...")
-                await asyncio.sleep(3)
-
-    # Optional last-resort backup if gTTS is installed in requirements.txt
+        _cleanup_files(part_paths)
+        if v_idx < len(VOICE_FALLBACKS) - 1:
+            print(f"Switching TTS voice from {voice} to {VOICE_FALLBACKS[v_idx + 1]}...")
+            await asyncio.sleep(3)
     try:
         from gtts import gTTS
         print("All Edge TTS voices failed; falling back to gTTS backup voice...")
-        clean_full = _clean_tts_text(text)
-        gTTS(text=clean_full, lang="en", tld="com").save(output_path)
+        gTTS(text=_clean_tts_text(text), lang="en", tld="com").save(output_path)
         if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
             print("Voiceover generated with gTTS backup.")
             return
@@ -435,81 +503,357 @@ async def generate_voiceover(text, output_path="voice.mp3", rate="+2%"):
     except Exception as gtts_err:
         last_error = gtts_err
         print(f"gTTS fallback also failed: {gtts_err}")
-
     raise RuntimeError(f"Voiceover generation failed across all Edge TTS voices. Last error: {last_error}")
 
+def get_audio_duration(audio_path):
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", audio_path],
+            stderr=subprocess.DEVNULL
+        ).decode().strip()
+        dur = float(out)
+        if dur > 0:
+            return dur
+    except Exception:
+        pass
+    from moviepy.editor import AudioFileClip
+    audio = AudioFileClip(audio_path)
+    dur = float(audio.duration)
+    audio.close()
+    return dur
+
+# ---------------- Option 1: Motion Graphics & Layout Helpers ----------------
 
 def get_font(size, bold=False):
-    path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-    try:
-        return ImageFont.truetype(path, size)
-    except Exception:
-        return ImageFont.load_default()
+    paths = (
+        ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]
+        if bold else
+        ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
+    )
+    for p in paths:
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
 
-def create_thumbnail(thumb_text, badge, palette, output_path="thumbnail.jpg"):
-    img = Image.new("RGB", (1280, 720), color=palette["bg"])
-    draw = ImageDraw.Draw(img)
+def cover_crop_resize(img, target_w, target_h, margin=POLLINATIONS_CROP_MARGIN):
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if margin > 0:
+        dx, dy = int(w * margin), int(h * margin)
+        if w - 2 * dx > 40 and h - 2 * dy > 40:
+            rgb = rgb.crop((dx, dy, w - dx, h - dy))
+            w, h = rgb.size
+    target_ratio, cur_ratio = target_w / target_h, w / h
+    if cur_ratio > target_ratio:
+        new_w = int(h * target_ratio)
+        left = (w - new_w) // 2
+        rgb = rgb.crop((left, 0, left + new_w, h))
+    else:
+        new_h = int(w / target_ratio)
+        top = (h - new_h) // 2
+        rgb = rgb.crop((0, top, w, top + new_h))
+    return rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
-    draw.rectangle([(20, 20), (1260, 700)], outline=palette["accent"], width=12)
-    draw.rectangle([(60, 60), (390, 120)], fill=palette["accent"])
-    draw.text((85, 72), badge, fill=(15, 23, 42), font=get_font(32, bold=True))
+def create_mesh_gradient(w, h, palette, variant=0):
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    xn, yn = xx / max(w - 1, 1), yy / max(h - 1, 1)
+    c1 = np.array(palette["bg1"], dtype=np.float32)
+    c2 = np.array(palette["bg2"], dtype=np.float32)
+    ac = np.array(palette["accent"], dtype=np.float32)
+    ac2 = np.array(palette["accent2"], dtype=np.float32)
 
-    font_big = get_font(110, bold=True)
-    wrapped = textwrap.fill(thumb_text.upper(), width=14)
-    draw.multiline_text((90, 200), wrapped, fill=(255, 255, 255), font=font_big, spacing=20)
+    mix = np.clip(0.55 * xn + 0.45 * yn if variant % 2 == 0 else 0.65 * (1 - xn) + 0.35 * yn, 0.0, 1.0)
+    rgb = c1[None, None, :] * (1 - mix[:, :, None]) + c2[None, None, :] * mix[:, :, None]
+    orb_sets = [((0.82, 0.24), (0.18, 0.80)), ((0.20, 0.26), (0.85, 0.78)), ((0.76, 0.72), (0.24, 0.22))]
+    for idx, (cx, cy) in enumerate(orb_sets[variant % 3]):
+        dist2 = ((xn - cx) / 0.42) ** 2 + ((yn - cy) / 0.56) ** 2
+        glow = np.exp(-dist2 * 1.45) * (0.26 if idx == 0 else 0.16)
+        rgb += glow[:, :, None] * (ac if idx == 0 else ac2)[None, None, :]
 
-    img.save(output_path, quality=95)
+    img = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), "RGB")
+    ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    step = max(56, w // 26)
+    for y in range(step // 2, h, step):
+        for x in range(step // 2, w, step):
+            od.ellipse((x - 1, y - 1, x + 2, y + 2), fill=(*palette["accent"], 28))
+    for offset in range(-h, w + h, max(160, w // 9)):
+        od.line([(offset, 0), (offset - h // 2, h)], fill=(*palette["accent"], 20), width=2)
+    return Image.alpha_composite(img.convert("RGBA"), ov).convert("RGB")
+
+def prepare_ai_bg(image_path, w, h, palette, darken=0.45, left_scrim=True):
+    with Image.open(image_path) as im:
+        base = cover_crop_resize(im, w, h, margin=POLLINATIONS_CROP_MARGIN)
+    base = ImageEnhance.Contrast(ImageEnhance.Color(base).enhance(1.14)).enhance(1.08)
+    base = base.filter(ImageFilter.GaussianBlur(radius=0.8))
+    arr = np.asarray(base, dtype=np.float32)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    xn, yn = xx / max(w - 1, 1), yy / max(h - 1, 1)
+    bg1 = np.array(palette["bg1"], dtype=np.float32)
+    arr = arr * (1 - darken) + bg1[None, None, :] * darken
+    if left_scrim:
+        scrim = np.clip(1.0 - xn * 1.18, 0.0, 1.0) ** 1.25 * 0.74
+        arr = arr * (1 - scrim[:, :, None]) + bg1[None, None, :] * scrim[:, :, None]
+    edge_v = np.clip(((xn - 0.5) * 1.9) ** 2 + ((yn - 0.5) * 1.9) ** 2 - 0.35, 0.0, 1.0) * 0.36
+    arr = arr * (1 - edge_v[:, :, None])
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
+
+def draw_rounded_card(draw, box, radius, fill_rgba, outline_rgba=None, width=2):
+    draw.rounded_rectangle(box, radius=radius, fill=fill_rgba, outline=outline_rgba, width=width)
+
+def draw_mini_infographic(img_rgba, box, palette, seed_idx=0):
+    x1, y1, x2, y2 = box
+    w, h = x2 - x1, y2 - y1
+    d = ImageDraw.Draw(img_rgba)
+    draw_rounded_card(d, box, 26, (*palette["panel"], 220), (*palette["accent"], 120), width=3)
+    ac, ac2 = palette["accent"], palette["accent2"]
+    mode = seed_idx % 3
+    if mode == 0:
+        bars = [0.28, 0.42, 0.36, 0.62, 0.78, 0.92]
+        pad_x, base_y, top_y = int(w * 0.12), y2 - int(h * 0.18), y1 + int(h * 0.22)
+        bw = (w - 2 * pad_x) // (len(bars) * 2 - 1)
+        for i, val in enumerate(bars):
+            bx1 = x1 + pad_x + i * (bw * 2)
+            by1 = int(base_y - (base_y - top_y) * val)
+            d.rounded_rectangle((bx1, by1, bx1 + bw, base_y), radius=8,
+                                fill=(*ac, 235) if i >= len(bars) - 2 else (*ac2, 165))
+        d.line([(x1 + pad_x - 10, base_y), (x2 - pad_x + 10, base_y)], fill=(255, 255, 255, 90), width=3)
+    elif mode == 1:
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        for r_frac, alpha in [(0.36, 55), (0.28, 95), (0.20, 150)]:
+            r = int(min(w, h) * r_frac)
+            d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(*ac, alpha), width=5)
+        ra = int(min(w, h) * 0.28)
+        d.arc((cx - ra, cy - ra, cx + ra, cy + ra), start=-90, end=195, fill=(*ac, 255), width=12)
+        ri = int(min(w, h) * 0.10)
+        d.ellipse((cx - ri, cy - ri, cx + ri, cy + ri), fill=(*ac, 220))
+    else:
+        px0, py0 = int(w * 0.12), int(h * 0.22)
+        pts = [(x1 + px0, y2 - py0), (x1 + int(w * 0.30), y2 - int(h * 0.36)),
+               (x1 + int(w * 0.48), y2 - int(h * 0.44)), (x1 + int(w * 0.66), y2 - int(h * 0.64)),
+               (x2 - px0, y1 + py0)]
+        for gy in range(y1 + py0, y2 - py0 + 1, max(40, h // 5)):
+            d.line([(x1 + px0, gy), (x2 - px0, gy)], fill=(255, 255, 255, 30), width=2)
+        d.line(pts, fill=(*ac, 240), width=7, joint="curve")
+        for i, (px, py) in enumerate(pts):
+            rr = 14 if i == len(pts) - 1 else 9
+            d.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(*ac, 255), outline=(10, 15, 30, 255), width=3)
+
+def extract_stat_badge(text):
+    patterns = [
+        r"\$\d[\d,]*(?:\.\d+)?[KMBkmb]?",
+        r"\d+(?:\.\d+)?%",
+        r"\b\d{1,3}[xX]\b",
+        r"\b\d+\s+(?:years?|months?|days?|hours?|minutes?|steps?|rules?|ways?|tools?|tips?)\b",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m and len(m.group(0).strip()) <= 12:
+            return m.group(0).strip().upper()
+    return None
+
+def fit_wrapped_font(draw, text, max_w, max_h, start_size=46, min_size=24, bold=True):
+    for size in range(start_size, min_size - 1, -2):
+        font = get_font(size, bold=bold)
+        chars = max(12, int(max_w / (size * 0.56)))
+        wrapped = textwrap.fill(text, width=chars)
+        spacing = max(8, int(size * 0.34))
+        bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        if tw <= max_w and th <= max_h:
+            return font, wrapped, spacing, tw, th
+    font = get_font(min_size, bold=bold)
+    wrapped = textwrap.fill(text, width=max(16, int(max_w / (min_size * 0.55))))
+    spacing = max(6, int(min_size * 0.32))
+    bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
+    return font, wrapped, spacing, bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+def create_thumbnail(thumb_text, badge, palette, ai_image_path=None, output_path="thumbnail.jpg"):
+    has_ai = bool(ai_image_path and os.path.exists(ai_image_path))
+    bg = prepare_ai_bg(ai_image_path, VIDEO_W, VIDEO_H, palette, darken=0.22, left_scrim=True) if has_ai else create_mesh_gradient(VIDEO_W, VIDEO_H, palette, variant=0)
+    canvas = bg.convert("RGBA")
+    d = ImageDraw.Draw(canvas)
+    d.rectangle([(18, 18), (VIDEO_W - 18, VIDEO_H - 18)], outline=(*palette["accent"], 230), width=10)
+    if not has_ai:
+        draw_mini_infographic(canvas, (760, 150, 1190, 560), palette, seed_idx=2)
+
+    fb = get_font(30, bold=True)
+    bb = d.textbbox((0, 0), badge, font=fb)
+    draw_rounded_card(d, (68, 66, 68 + (bb[2] - bb[0]) + 56, 128), 31, (*palette["accent"], 255))
+    d.text((96, 80), badge, fill=(10, 15, 28, 255), font=fb)
+
+    max_tw = 680 if has_ai else 640
+    fbig, wrapped, spacing, tw, th = fit_wrapped_font(d, thumb_text.upper().strip(), max_tw, 410, start_size=108, min_size=60, bold=True)
+    y_text = max(175, 395 - th // 2)
+    d.multiline_text((74, y_text + 8), wrapped, fill=(0, 0, 0, 195), font=fbig, spacing=spacing)
+    d.multiline_text((68, y_text), wrapped, fill=(255, 255, 255, 255), font=fbig, spacing=spacing)
+    bar_y = min(635, y_text + th + 28)
+    d.rounded_rectangle((68, bar_y, 290, bar_y + 12), radius=6, fill=(*palette["accent"], 255))
+    canvas.convert("RGB").save(output_path, quality=95)
     return output_path
 
-def create_slides(title, script, palette):
-    sentences = [s.strip() for s in script.replace("!", ".").replace("?", ".").split(".") if s.strip()]
-    chunks = [". ".join(sentences[i:i+2]) + "." for i in range(0, len(sentences), 2)]
-    slide_paths = []
-    total = max(len(chunks), 1)
+def split_long_scenes(script):
+    clean = _clean_tts_text(script)
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
+    if not sents:
+        return [clean]
+    group_size = 2
+    while math.ceil(len(sents) / group_size) > MAX_SCENES:
+        group_size += 1
+    return [" ".join(sents[i:i + group_size]).strip() for i in range(0, len(sents), group_size) if sents[i:i + group_size]]
 
-    font_title = get_font(36, bold=True)
-    font_body = get_font(34, bold=False)
+def render_long_scene_assets(idx, total, title, chunk, badge, palette, ai_images, scene_dir):
+    has_ai = len(ai_images) > 0
+    layouts = ["hero", "split", "spotlight"] if has_ai else ["spotlight", "split"]
+    layout = layouts[idx % len(layouts)]
+    ai_img = ai_images[idx % len(ai_images)] if has_ai else None
 
-    for i, chunk in enumerate(chunks):
-        img = Image.new("RGB", (1280, 720), color=palette["bg"])
-        draw = ImageDraw.Draw(img)
+    bg_path = os.path.join(scene_dir, f"bg_{idx:03d}.png")
+    ov_path = os.path.join(scene_dir, f"ov_{idx:03d}.png")
+    bg = prepare_ai_bg(ai_img, BG_W, BG_H, palette, darken=0.45, left_scrim=True) if (layout == "hero" and ai_img) else create_mesh_gradient(BG_W, BG_H, palette, variant=idx)
+    bg.save(bg_path, quality=92)
 
-        draw.rectangle([(0, 0), (1280, 105)], fill=palette["bar"])
-        draw.text((50, 32), title[:58], fill=palette["accent"], font=font_title)
+    ov = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    f_badge, f_top, f_cnt = get_font(22, True), get_font(23, False), get_font(22, True)
+    bb = d.textbbox((0, 0), badge, font=f_badge)
+    draw_rounded_card(d, (48, 34, 48 + (bb[2] - bb[0]) + 40, 78), 22, (*palette["accent"], 240))
+    d.text((68, 44), badge, fill=(10, 15, 28, 255), font=f_badge)
 
-        wrapped = textwrap.fill(chunk, width=48)
-        draw.multiline_text((75, 200), wrapped, fill=(241, 245, 249), font=font_body, spacing=20)
+    short_title = title[:52] + ("..." if len(title) > 52 else "")
+    tb = d.textbbox((0, 0), short_title, font=f_top)
+    d.text((VIDEO_W - 48 - (tb[2] - tb[0]), 44), short_title, fill=(226, 232, 240, 210), font=f_top)
 
-        progress_width = int(1280 * ((i + 1) / total))
-        draw.rectangle([(0, 706), (1280, 720)], fill=palette["bar"])
-        draw.rectangle([(0, 706), (progress_width, 720)], fill=palette["accent"])
+    stat = extract_stat_badge(chunk)
+    num_lbl = f"{idx + 1:02d}"
+    if layout == "hero":
+        draw_rounded_card(d, (48, 340, 860, 668), 26, (*palette["panel"], 214), (*palette["accent"], 130), width=3)
+        d.rounded_rectangle((48, 370, 58, 638), radius=5, fill=(*palette["accent"], 255))
+        if stat:
+            fs = get_font(26, True)
+            sb = d.textbbox((0, 0), stat, font=fs)
+            draw_rounded_card(d, (88, 368, 88 + (sb[2] - sb[0]) + 36, 416), 24, (*palette["accent"], 255))
+            d.text((106, 378), stat, fill=(10, 15, 28, 255), font=fs)
+            y0, mh = 434, 205
+        else:
+            d.text((88, 370), f"KEY TAKEAWAY  •  {idx + 1:02d}/{total:02d}", fill=(*palette["accent"], 235), font=f_cnt)
+            y0, mh = 414, 225
+        fb, wrapped, spacing, tw, th = fit_wrapped_font(d, chunk, 730, mh, start_size=36, min_size=24, bold=True)
+        d.multiline_text((88, y0 + max(0, (mh - th) // 2)), wrapped, fill=(248, 250, 252, 255), font=fb, spacing=spacing)
+    elif layout == "split":
+        draw_rounded_card(d, (48, 130, 672, 650), 28, (*palette["panel"], 220), (255, 255, 255, 36), width=2)
+        d.rounded_rectangle((78, 166, 150, 174), radius=4, fill=(*palette["accent"], 255))
+        hdr = f"HIGHLIGHT: {stat}" if stat else f"SECTION {num_lbl} OF {total:02d}"
+        d.text((78, 188), hdr, fill=(*palette["accent"], 250), font=get_font(24, True))
+        fb, wrapped, spacing, tw, th = fit_wrapped_font(d, chunk, 548, 375, start_size=36, min_size=24, bold=False)
+        d.multiline_text((78, 240 + max(0, (375 - th) // 2)), wrapped, fill=(241, 245, 249, 255), font=fb, spacing=spacing)
+        rbox = (712, 130, 1232, 650)
+        if ai_img:
+            with Image.open(ai_img) as im:
+                framed = cover_crop_resize(im, rbox[2] - rbox[0], rbox[3] - rbox[1], margin=POLLINATIONS_CROP_MARGIN)
+            framed = ImageEnhance.Color(framed).enhance(1.12)
+            mask = Image.new("L", framed.size, 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, framed.width, framed.height), radius=26, fill=255)
+            ov.paste(framed, (rbox[0], rbox[1]), mask)
+            d.rounded_rectangle(rbox, radius=26, outline=(*palette["accent"], 190), width=4)
+        else:
+            draw_mini_infographic(ov, rbox, palette, seed_idx=idx)
+    else:
+        cx, cy = 225, 390
+        for r, a, wd in [(136, 45, 4), (112, 95, 5), (92, 195, 7)]:
+            d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(*palette["accent"], a), width=wd)
+        d.ellipse((cx - 82, cy - 82, cx + 82, cy + 82), fill=(*palette["panel"], 235))
+        anchor = stat if (stat and len(stat) <= 8) else num_lbl
+        fa = get_font(42 if len(anchor) >= 5 else 68, True)
+        ab = d.textbbox((0, 0), anchor, font=fa)
+        d.text((cx - (ab[2] - ab[0]) // 2, cy - (ab[3] - ab[1]) // 2 - 6), anchor, fill=(255, 255, 255, 255), font=fa)
+        sub = "KEY STAT" if anchor == stat else f"STEP {idx + 1}"
+        sb = d.textbbox((0, 0), sub, font=f_cnt)
+        d.text((cx - (sb[2] - sb[0]) // 2, cy + 156), sub, fill=(*palette["accent"], 240), font=f_cnt)
+        draw_rounded_card(d, (410, 155, 1232, 625), 28, (*palette["panel"], 220), (*palette["accent"], 100), width=3)
+        fb, wrapped, spacing, tw, th = fit_wrapped_font(d, chunk, 730, 385, start_size=39, min_size=25, bold=True)
+        d.multiline_text((456, 198 + max(0, (385 - th) // 2)), wrapped, fill=(248, 250, 252, 255), font=fb, spacing=spacing)
 
-        path = f"slide_{i}.png"
-        img.save(path)
-        slide_paths.append(path)
-    return slide_paths, chunks
+    ov.save(ov_path)
+    return bg_path, ov_path
 
-def assemble_video(slide_paths, chunks, audio_path, output_path, temp_audio):
-    audio = AudioFileClip(audio_path)
+def build_zoompan_expr(cam_idx, frames):
+    denom = max(frames - 1, 1)
+    mode = cam_idx % 4
+    if mode == 0:
+        return f"zoompan=z='1+0.12*(on/{denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={VIDEO_W}x{VIDEO_H}:fps={FPS}"
+    if mode == 1:
+        return f"zoompan=z='1.12-0.12*(on/{denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={VIDEO_W}x{VIDEO_H}:fps={FPS}"
+    if mode == 2:
+        return f"zoompan=z='1.10':x='(iw-iw/zoom)*(on/{denom})':y='ih/2-(ih/zoom/2)':d={frames}:s={VIDEO_W}x{VIDEO_H}:fps={FPS}"
+    return f"zoompan=z='1.10':x='(iw-iw/zoom)*(1-on/{denom})':y='ih/2-(ih/zoom/2)':d={frames}:s={VIDEO_W}x{VIDEO_H}:fps={FPS}"
+
+def render_long_video_ffmpeg(title, script, badge, palette, ai_images, audio_path, output_path="final_video.mp4"):
+    chunks = split_long_scenes(script)
+    total_dur = get_audio_duration(audio_path)
     total_chars = sum(max(len(c), 1) for c in chunks)
-    clips = []
-    for path, chunk in zip(slide_paths, chunks):
-        dur = audio.duration * (max(len(chunk), 1) / total_chars)
-        clips.append(ImageClip(path).set_duration(dur))
-    final_video = concatenate_videoclips(clips, method="compose").set_audio(audio)
-    final_video.write_videofile(
-        output_path,
-        fps=24,
-        codec="libx264",
-        audio_codec="aac",
-        temp_audiofile=temp_audio,
-        remove_temp=True,
-        threads=4
-    )
-    final_duration = audio.duration
-    final_video.close()
-    audio.close()
-    return output_path, final_duration
+    scene_dir = "scenes_long"
+    os.makedirs(scene_dir, exist_ok=True)
+    temp_files, clip_paths, offset = [], [], 0.0
+    try:
+        for i, chunk in enumerate(chunks):
+            dur = max(0.5, total_dur - offset) if i == len(chunks) - 1 else total_dur * (max(len(chunk), 1) / total_chars)
+            frames = max(12, int(round(dur * FPS)))
+            bg_path, ov_path = render_long_scene_assets(i, len(chunks), title, chunk, badge, palette, ai_images, scene_dir)
+            clip_path = os.path.join(scene_dir, f"clip_{i:03d}.mp4")
+            temp_files.extend([bg_path, ov_path, clip_path])
+
+            zp = build_zoompan_expr(i, frames)
+            bar_x = f"-{VIDEO_W}+{VIDEO_W}*min(1,(t+{offset:.3f})/{max(total_dur, 0.1):.3f})"
+            fc = (
+                f"[0:v]{zp},fade=t=in:st=0:d=0.25,format=yuv420p[bg];"
+                f"[1:v]format=rgba,fade=t=in:st=0:d=0.35:alpha=1[ov];"
+                f"color=c={palette['hex']}:s={VIDEO_W}x10:r={FPS}:d={dur + 0.5:.3f}[bar];"
+                f"[bg][ov]overlay=x=0:y='if(lt(t,0.38),36*(1-t/0.38)*(1-t/0.38),0)':eval=frame:format=auto:shortest=1[v1];"
+                f"[v1]drawbox=x=0:y={VIDEO_H-10}:w={VIDEO_W}:h=10:color=0x0f172a@0.72:t=fill[v2];"
+                f"[v2][bar]overlay=x='{bar_x}':y={VIDEO_H-10}:eval=frame:format=auto:shortest=1,format=yuv420p[vout]"
+            )
+            cmd = [
+                "ffmpeg", "-y",
+                "-i", bg_path,
+                "-framerate", str(FPS), "-loop", "1", "-t", f"{dur + 0.5:.3f}", "-i", ov_path,
+                "-filter_complex", fc, "-map", "[vout]", "-t", f"{dur:.3f}",
+                "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+                "-pix_fmt", "yuv420p", "-an", clip_path
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            clip_paths.append(clip_path)
+            offset += dur
+            if (i + 1) % 10 == 0 or i == len(chunks) - 1:
+                print(f"Rendered long scene {i + 1}/{len(chunks)} ({offset:.1f}s/{total_dur:.1f}s)")
+
+        concat_txt = os.path.join(scene_dir, "concat.txt")
+        temp_files.append(concat_txt)
+        with open(concat_txt, "w", encoding="utf-8") as f:
+            for p in clip_paths:
+                safe_p = os.path.abspath(p).replace("\\", "/").replace("'", "'\\''")
+                f.write(f"file '{safe_p}'\n")
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt,
+             "-i", audio_path, "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+             "-movflags", "+faststart", "-shortest", output_path],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        )
+        return output_path, total_dur
+    finally:
+        _cleanup_files(temp_files)
+        try:
+            os.rmdir(scene_dir)
+        except OSError:
+            pass
+
+# ---------------- YouTube Upload ----------------
 
 def build_youtube_client():
     creds = Credentials(
@@ -524,28 +868,15 @@ def build_youtube_client():
 
 def upload_video(youtube, video_path, title, description, tags, thumb_path=None):
     body = {
-        "snippet": {
-            "title": title[:100],
-            "description": description,
-            "tags": tags,
-            "categoryId": "28"
-        },
-        "status": {
-            "privacyStatus": "public",
-            "selfDeclaredMadeForKids": False
-        }
+        "snippet": {"title": title[:100], "description": description, "tags": tags, "categoryId": "28"},
+        "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}
     }
     media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    response = request.execute()
+    response = youtube.videos().insert(part="snippet,status", body=body, media_body=media).execute()
     video_id = response["id"]
     print(f"Uploaded Video ID: {video_id}")
-
     if thumb_path:
-        youtube.thumbnails().set(
-            videoId=video_id,
-            media_body=MediaFileUpload(thumb_path)
-        ).execute()
+        youtube.thumbnails().set(videoId=video_id, media_body=MediaFileUpload(thumb_path)).execute()
         print("Custom thumbnail uploaded successfully.")
     return video_id
 
@@ -556,20 +887,29 @@ if __name__ == "__main__":
     youtube = build_youtube_client()
 
     if UPLOAD_LONG_VIDEO and meta.get("script"):
+        ai_images = []
+        fetcher = PollinationsFetcher(enabled=ENABLE_POLLINATIONS, max_images=POLLINATIONS_MAX_IMAGES)
+        visual_prompts = prepare_visual_prompts(meta)
+
+        # Fetch hero AI image BEFORE TTS so voiceover time overlaps the 45s cooldown
+        hero_img = fetcher.fetch_image(visual_prompts[0], "ai_long_0.jpg", width=768, height=432)
+        if hero_img:
+            ai_images.append(hero_img)
+
         asyncio.run(generate_voiceover(meta["script"], output_path="voice.mp3", rate="+2%"))
-        thumb_file = create_thumbnail(meta["thumb_text"], meta["badge"], palette)
-        slides, long_chunks = create_slides(meta["title"], meta["script"], palette)
-        video_file, long_dur = assemble_video(
-            slides, long_chunks, "voice.mp3", "final_video.mp4", "temp_long.m4a"
-        )
+
+        for i in range(1, len(visual_prompts)):
+            if fetcher.disabled_reason:
+                break
+            extra = fetcher.fetch_image(visual_prompts[i], f"ai_long_{i}.jpg", width=768, height=432)
+            if extra:
+                ai_images.append(extra)
+
+        print(f"Using {len(ai_images)} Pollinations AI image(s) + Option 1 motion graphics.")
+        thumb_file = create_thumbnail(meta["thumb_text"], meta["badge"], palette, ai_image_path=ai_images[0] if ai_images else None)
+        video_file, long_dur = render_long_video_ffmpeg(meta["title"], meta["script"], meta["badge"], palette, ai_images, "voice.mp3")
         print(f"Long video rendered ({long_dur:.1f}s).")
-        upload_video(
-            youtube,
-            video_file,
-            meta["title"],
-            meta["description"],
-            meta["tags"],
-            thumb_path=thumb_file
-        )
+        upload_video(youtube, video_file, meta["title"], meta["description"], meta["tags"], thumb_path=thumb_file)
+        _cleanup_files(ai_images)
         save_used_topic(meta["title"])
         print(f"Saved '{meta['title']}' to {HISTORY_FILE}")
