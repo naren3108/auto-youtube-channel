@@ -2,9 +2,15 @@ name: Auto YouTube Channel
 
 on:
   schedule:
-        - cron: "0 4,8,12,16 * * *"
-
+    - cron: "0 4,8,12,16 * * *"
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: yt-long-publish
+  cancel-in-progress: false
 
 jobs:
   build_and_upload:
@@ -26,7 +32,19 @@ jobs:
       - name: Run YouTube Automation
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          YT_API_KEY: ${{ secrets.YT_API_KEY }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
         run: python auto_youtube.py
+
+      - name: Save Used Topic History
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add used_topics.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Log published video topic"
+            git pull --rebase --autostash origin main
+            git push
+          fi
