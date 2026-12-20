@@ -1,4 +1,4 @@
-# auto_shorts.py - 15-30s YouTube Shorts: Alternating EN/HI + Kinetic Captions + Pollinations AI + Trends + Fallbacks
+# auto_shorts.py - 15-30s YouTube Shorts: EN/HI + uploadLimitExceeded Safe Exit + Kinetic Captions + AI + Trends
 import os
 import re
 import html
@@ -974,6 +974,20 @@ def render_short_ffmpeg(badge_display, lang, short_script, palette, ai_image_pat
         except OSError:
             pass
 
+def _is_upload_limit_error(err):
+    chunks = [str(err)]
+    content = getattr(err, "content", None)
+    if content:
+        chunks.append(content.decode("utf-8", errors="ignore") if isinstance(content, (bytes, bytearray)) else str(content))
+    details = getattr(err, "error_details", None)
+    if details:
+        chunks.append(str(details))
+    reason = getattr(err, "reason", None)
+    if reason:
+        chunks.append(str(reason))
+    blob = " ".join(chunks).lower()
+    return ("uploadlimitexceeded" in blob) or ("exceeded the number of videos they may upload" in blob)
+
 def upload_short(video_path, title, description, tags, lang="en"):
     creds = Credentials(
         token=None,
@@ -996,7 +1010,16 @@ def upload_short(video_path, title, description, tags, lang="en"):
         "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}
     }
     media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
-    response = youtube.videos().insert(part="snippet,status", body=body, media_body=media).execute()
+    try:
+        response = youtube.videos().insert(part="snippet,status", body=body, media_body=media).execute()
+    except Exception as e:
+        if _is_upload_limit_error(e):
+            print(
+                "YouTube daily upload limit reached (uploadLimitExceeded). "
+                "Exiting cleanly with status 0; Shorts history unchanged so the next run retries this same language."
+            )
+            return None
+        raise
     video_id = response["id"]
     print(f"Uploaded Short ID ({lang.upper()}): {video_id}")
     return video_id
@@ -1045,7 +1068,12 @@ if __name__ == "__main__":
     final_desc = f"{meta['description'].strip()}\n\n#Shorts"
     final_tags = list(dict.fromkeys(list(meta.get("tags", [])) + ["Shorts"]))
 
-    upload_short(short_file, final_title, final_desc, final_tags, lang=lang)
-    _cleanup_files([ai_hero])
-    save_used_short(raw_title)
-    print(f"Saved '{raw_title}' to {SHORTS_HISTORY_FILE}")
+    try:
+        video_id = upload_short(short_file, final_title, final_desc, final_tags, lang=lang)
+        if video_id:
+            save_used_short(raw_title)
+            print(f"Saved '{raw_title}' to {SHORTS_HISTORY_FILE}")
+        else:
+            print("Skipped saving Short to history due to uploadLimitExceeded; will retry on next scheduled run.")
+    finally:
+        _cleanup_files([ai_hero, short_file])

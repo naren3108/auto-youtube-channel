@@ -1,4 +1,4 @@
-# auto_youtube.py - Long-form YouTube automation: Alternating EN/HI + Motion Graphics + Pollinations AI + Trends + Fallbacks
+# auto_youtube.py - Long-form YouTube automation: EN/HI + 8-min Guard + uploadLimitExceeded Safe Exit + Motion Graphics + AI + Trends
 import os
 import re
 import html
@@ -49,6 +49,11 @@ VIDEO_W, VIDEO_H = 1280, 720
 BG_W, BG_H = 1600, 900              # 1.25x supersampled canvas for smooth zoompan
 FPS = 24
 MAX_SCENES = 44
+
+# 8-minute minimum duration guard (enables mid-roll ads once monetized)
+LONG_MIN_SECONDS = 490.0            # 8m 10s safety buffer above YouTube's 8:00 (480s) mark
+LONG_MIN_WORDS_BY_LANG = {"en": 1280, "hi": 1350}
+LONG_MAX_EXTENSION_PASSES = 2       # Up to 2 pre-TTS word expansions & 2 post-TTS audio top-ups
 
 HIGH_RPM_CATEGORIES = [
     ("AI & TECH", "Free AI tools, automation workflows, and prompt engineering that save time or make money"),
@@ -119,7 +124,7 @@ VOICE_FALLBACKS_BY_LANG = {
     "en": ["en-US-AndrewNeural", "en-US-GuyNeural", "en-US-ChristopherNeural", "en-US-BrianNeural"],
     "hi": ["hi-IN-MadhurNeural", "hi-IN-SwaraNeural"],
 }
-VOICE_RATE_BY_LANG = {"en": "+2%", "hi": "+3%"}
+VOICE_RATE_BY_LANG = {"en": "+2%", "hi": "+0%"}
 TTS_CHUNK_MAX_CHARS = 1200
 TTS_CHUNK_RETRIES = 2
 TTS_CHUNK_DELAY = 0.6
@@ -312,14 +317,14 @@ def generate_script_and_metadata(used_topics, lang="en"):
         thumb_spec = "2 to 4 punchy Hindi words in Devanagari (may include short acronyms like AI/SIP or ₹ numbers)"
         desc_spec = "4-line Hindi YouTube description in Devanagari summarizing what viewers will learn, plus 5 relevant hashtags"
         tags_spec = "list of 10 high-search-volume Hindi and Hinglish tags"
-        script_spec = "a 1,250-to-1,400-word spoken narration script in natural conversational Hindi (Devanagari script), plain text only. Start with a strong 15-second hook, break into clear numbered points with relatable Indian real-world examples (INR/₹ where relevant), and end with a subscribe call to action. End sentences with । or ? or !. No stage directions, no markdown, no bullet symbols."
+        script_spec = "a detailed 1,400-to-1,600-word spoken narration script (must comfortably fill 8.5 to 10 minutes aloud) in natural conversational Hindi (Devanagari script), plain text only. Start with a strong 15-second hook, cover 7 to 9 detailed numbered points with relatable Indian real-world examples (INR/₹ figures, step-by-step walkthroughs, common mistakes), and end with a subscribe call to action. Do NOT summarize briefly. End sentences with । or ? or !. No stage directions, no markdown, no bullet symbols."
     else:
         lang_rules = "LANGUAGE: Write in clear, natural global English targeting US/UK/Canada/India audiences."
         title_spec = "high-CTR SEO title under 65 characters"
         thumb_spec = "3 to 4 punchy ALL-CAPS words for the thumbnail"
         desc_spec = "4-line YouTube description explaining what viewers will learn, plus 5 relevant hashtags"
         tags_spec = "list of 10 high-search-volume tags"
-        script_spec = "a 1,350-word spoken narration script in plain text. Start with a strong 15-second hook, break into clear numbered points with practical real-world examples, and end with a call to subscribe. No stage directions, no markdown, no bullet symbols."
+        script_spec = "a detailed 1,350-to-1,550-word spoken narration script (must comfortably fill 8.5 to 10 minutes aloud) in plain text. Start with a strong 15-second hook, cover 7 to 9 detailed numbered points with practical real-world examples, and end with a call to subscribe. Do NOT summarize briefly. No stage directions, no markdown, no bullet symbols."
 
     prompt = f"""
     {trend_block}
@@ -347,6 +352,104 @@ def generate_script_and_metadata(used_topics, lang="en"):
     data["badge_display"] = BADGE_HI[badge] if lang == "hi" else badge
     data["lang"] = lang
     return data
+
+def generate_script_extension(title, existing_script, needed_words, lang="en", badge="FINANCE"):
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    needed_words = max(200, min(850, int(needed_words)))
+    tail_excerpt = existing_script[-1200:].strip()
+
+    if lang == "hi":
+        prompt = f"""
+        You are extending a Hindi YouTube explainer video script titled: "{title}" (category: {badge}).
+        The script generated so far is too short to reach YouTube's 8-minute mid-roll threshold.
+
+        End of the script so far (DO NOT repeat these exact lines):
+        {tail_excerpt}
+
+        Write ONE seamless continuation section in natural, conversational HINDI (Devanagari script, plain text only) of STRICTLY {needed_words} to {needed_words + 120} words.
+        - Open naturally as a bonus deep-dive transition (for example, covering bonus strategies, common mistakes Indians make, a step-by-step ₹ example, and quick FAQs).
+        - Keep natural terms like AI, SIP, EMI, UPI, ETF, ROI, and ₹ figures where helpful.
+        - End sentences with । or ? or !. No markdown, no bullet symbols, no stage directions.
+        - Finish with a brief natural subscribe reminder.
+
+        Return ONLY valid JSON with one key:
+        - "extra_script": the plain-text Hindi continuation narration
+        """
+    else:
+        prompt = f"""
+        You are extending a YouTube explainer video script titled: "{title}" (category: {badge}).
+        The script generated so far is too short to reach YouTube's 8-minute mid-roll threshold.
+
+        End of the script so far (DO NOT repeat these exact lines):
+        {tail_excerpt}
+
+        Write ONE seamless continuation section in clear, natural English (plain text only) of STRICTLY {needed_words} to {needed_words + 120} words.
+        - Open naturally as a bonus deep-dive transition (for example, bonus strategies, common mistakes to avoid, a concrete numerical walkthrough, and quick FAQs).
+        - Plain spoken narration only: no markdown, no bullet symbols, no stage directions.
+        - Finish with a brief natural subscribe reminder.
+
+        Return ONLY valid JSON with one key:
+        - "extra_script": the plain-text English continuation narration
+        """
+    data = generate_json_with_fallback(
+        client, prompt,
+        required_keys=("extra_script",),
+        non_empty_key="extra_script"
+    )
+    return data["extra_script"].strip()
+
+def expand_script_before_tts(meta, lang="en"):
+    min_words = LONG_MIN_WORDS_BY_LANG.get(lang, 1280)
+    script = (meta.get("script") or "").strip()
+    for p in range(1, LONG_MAX_EXTENSION_PASSES + 1):
+        wc = len(script.split())
+        if wc >= min_words:
+            break
+        needed = max(260, min(750, (min_words + 140) - wc))
+        print(f"Script has {wc} words (< {min_words} min for {lang.upper()}); expanding (+{needed}w, pass {p}/{LONG_MAX_EXTENSION_PASSES})...")
+        try:
+            extra = generate_script_extension(meta["title"], script, needed, lang=lang, badge=meta.get("badge", "FINANCE"))
+            if extra:
+                script = f"{script}\n\n{extra}".strip()
+                meta["script"] = script
+                print(f"Expanded script length: {len(script.split())} words.")
+        except Exception as e:
+            print(f"Pre-TTS script expansion skipped ({e}); continuing with current script.")
+            break
+    return meta
+
+async def ensure_min_audio_duration(meta, audio_path="voice.mp3", lang="en"):
+    dur = get_audio_duration(audio_path)
+    for p in range(1, LONG_MAX_EXTENSION_PASSES + 1):
+        if dur >= LONG_MIN_SECONDS:
+            break
+        script = (meta.get("script") or "").strip()
+        wc = max(len(script.split()), 1)
+        actual_wps = min(3.3, max(1.8, wc / max(dur, 1.0)))
+        shortfall = (LONG_MIN_SECONDS + 20.0) - dur
+        needed_words = max(220, min(850, int(round(shortfall * actual_wps))))
+        print(
+            f"Audio is {dur:.1f}s (< {LONG_MIN_SECONDS:.0f}s target); generating bonus section "
+            f"(~{needed_words} words, pass {p}/{LONG_MAX_EXTENSION_PASSES})..."
+        )
+        extra_mp3 = f"voice_extra_{p}.mp3"
+        merged_mp3 = f"voice_merged_{p}.mp3"
+        try:
+            extra_text = generate_script_extension(meta["title"], script, needed_words, lang=lang, badge=meta.get("badge", "FINANCE"))
+            if not extra_text:
+                break
+            await generate_voiceover(extra_text, output_path=extra_mp3, lang=lang)
+            _concat_mp3_files([audio_path, extra_mp3], merged_mp3)
+            os.replace(merged_mp3, audio_path)
+            meta["script"] = f"{script}\n\n{extra_text}".strip()
+            dur = get_audio_duration(audio_path)
+            print(f"Extended audio duration: {dur:.1f}s ({len(meta['script'].split())} words total).")
+        except Exception as e:
+            print(f"Audio length top-up skipped ({e}); proceeding with {dur:.1f}s audio.")
+            break
+        finally:
+            _cleanup_files([extra_mp3, merged_mp3])
+    return dur
 
 # ---------------- Option 3: Pollinations Classic Free AI Images ----------------
 
@@ -1034,6 +1137,20 @@ def build_youtube_client():
     )
     return build("youtube", "v3", credentials=creds)
 
+def _is_upload_limit_error(err):
+    chunks = [str(err)]
+    content = getattr(err, "content", None)
+    if content:
+        chunks.append(content.decode("utf-8", errors="ignore") if isinstance(content, (bytes, bytearray)) else str(content))
+    details = getattr(err, "error_details", None)
+    if details:
+        chunks.append(str(details))
+    reason = getattr(err, "reason", None)
+    if reason:
+        chunks.append(str(reason))
+    blob = " ".join(chunks).lower()
+    return ("uploadlimitexceeded" in blob) or ("exceeded the number of videos they may upload" in blob)
+
 def upload_video(youtube, video_path, title, description, tags, lang="en", thumb_path=None):
     body = {
         "snippet": {
@@ -1047,7 +1164,16 @@ def upload_video(youtube, video_path, title, description, tags, lang="en", thumb
         "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}
     }
     media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
-    response = youtube.videos().insert(part="snippet,status", body=body, media_body=media).execute()
+    try:
+        response = youtube.videos().insert(part="snippet,status", body=body, media_body=media).execute()
+    except Exception as e:
+        if _is_upload_limit_error(e):
+            print(
+                "YouTube daily upload limit reached (uploadLimitExceeded). "
+                "Exiting cleanly with status 0; history unchanged so the next run retries this same language."
+            )
+            return None
+        raise
     video_id = response["id"]
     print(f"Uploaded Video ID ({lang.upper()}): {video_id}")
     if thumb_path:
@@ -1068,30 +1194,44 @@ if __name__ == "__main__":
 
     if UPLOAD_LONG_VIDEO and meta.get("script"):
         ai_images = []
-        fetcher = PollinationsFetcher(enabled=ENABLE_POLLINATIONS, max_images=POLLINATIONS_MAX_IMAGES)
-        visual_prompts = prepare_visual_prompts(meta)
+        thumb_file = None
+        video_file = None
+        try:
+            meta = expand_script_before_tts(meta, lang=lang)
+            print(f"Pre-TTS script length ({lang.upper()}): {len(meta['script'].split())} words.")
 
-        hero_img = fetcher.fetch_image(visual_prompts[0], "ai_long_0.jpg", width=768, height=432)
-        if hero_img:
-            ai_images.append(hero_img)
+            fetcher = PollinationsFetcher(enabled=ENABLE_POLLINATIONS, max_images=POLLINATIONS_MAX_IMAGES)
+            visual_prompts = prepare_visual_prompts(meta)
 
-        asyncio.run(generate_voiceover(meta["script"], output_path="voice.mp3", lang=lang))
+            hero_img = fetcher.fetch_image(visual_prompts[0], "ai_long_0.jpg", width=768, height=432)
+            if hero_img:
+                ai_images.append(hero_img)
 
-        for i in range(1, len(visual_prompts)):
-            if fetcher.disabled_reason:
-                break
-            extra = fetcher.fetch_image(visual_prompts[i], f"ai_long_{i}.jpg", width=768, height=432)
-            if extra:
-                ai_images.append(extra)
+            asyncio.run(generate_voiceover(meta["script"], output_path="voice.mp3", lang=lang))
+            final_audio_dur = asyncio.run(ensure_min_audio_duration(meta, audio_path="voice.mp3", lang=lang))
+            print(f"Final audio duration ({lang.upper()}): {final_audio_dur:.1f}s ({final_audio_dur / 60:.2f} min).")
 
-        print(f"Using {len(ai_images)} Pollinations AI image(s) + Option 1 motion graphics ({lang.upper()}).")
-        thumb_file = create_thumbnail(meta["thumb_text"], meta["badge_display"], palette,
-                                      ai_image_path=ai_images[0] if ai_images else None)
-        video_file, long_dur = render_long_video_ffmpeg(
-            meta["title"], meta["script"], meta["badge_display"], lang, palette, ai_images, "voice.mp3"
-        )
-        print(f"Long video rendered ({long_dur:.1f}s, {lang.upper()}).")
-        upload_video(youtube, video_file, meta["title"], meta["description"], meta["tags"], lang=lang, thumb_path=thumb_file)
-        _cleanup_files(ai_images)
-        save_used_topic(meta["title"])
-        print(f"Saved '{meta['title']}' to {HISTORY_FILE}")
+            for i in range(1, len(visual_prompts)):
+                if fetcher.disabled_reason:
+                    break
+                extra = fetcher.fetch_image(visual_prompts[i], f"ai_long_{i}.jpg", width=768, height=432)
+                if extra:
+                    ai_images.append(extra)
+
+            print(f"Using {len(ai_images)} Pollinations AI image(s) + Option 1 motion graphics ({lang.upper()}).")
+            thumb_file = create_thumbnail(meta["thumb_text"], meta["badge_display"], palette,
+                                          ai_image_path=ai_images[0] if ai_images else None)
+            video_file, long_dur = render_long_video_ffmpeg(
+                meta["title"], meta["script"], meta["badge_display"], lang, palette, ai_images, "voice.mp3"
+            )
+            print(f"Long video rendered ({long_dur:.1f}s, {lang.upper()}).")
+            video_id = upload_video(
+                youtube, video_file, meta["title"], meta["description"], meta["tags"], lang=lang, thumb_path=thumb_file
+            )
+            if video_id:
+                save_used_topic(meta["title"])
+                print(f"Saved '{meta['title']}' to {HISTORY_FILE}")
+            else:
+                print("Skipped saving to history due to uploadLimitExceeded; will retry on next scheduled run.")
+        finally:
+            _cleanup_files(ai_images + [thumb_file, video_file])
