@@ -1,4 +1,4 @@
-# auto_youtube.py - Long-form YouTube automation with live trend search + Gemini 503 fallback
+# auto_youtube.py - Long-form YouTube automation with trend search, Gemini fallback & TTS retries
 import os
 import re
 import html
@@ -7,6 +7,7 @@ import time
 import random
 import asyncio
 import textwrap
+import subprocess
 from datetime import datetime, timedelta, timezone
 import edge_tts
 from PIL import Image, ImageDraw, ImageFont
@@ -67,7 +68,15 @@ TRENDING_QUERIES = {
     ]
 }
 
-VOICE = "en-US-AndrewNeural"
+VOICE_FALLBACKS = [
+    "en-US-AndrewNeural",
+    "en-US-GuyNeural",
+    "en-US-ChristopherNeural",
+    "en-US-BrianNeural",
+]
+TTS_CHUNK_MAX_CHARS = 1200
+TTS_CHUNK_RETRIES = 2
+TTS_CHUNK_DELAY = 0.6
 
 PALETTES = [
     {"bg": (15, 23, 42), "bar": (30, 41, 59), "accent": (56, 189, 248)},
@@ -278,9 +287,157 @@ def generate_script_and_metadata(used_topics):
     data["badge"] = badge
     return data
 
+def _clean_tts_text(text):
+    text = (text or "").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    text = text.replace("\u2018", "'").replace("\u2019", "'")
+    text = text.replace("\u201c", '"').replace("\u201d", '"')
+    text = text.replace("\u2014", " - ").replace("\u2013", " - ")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+def _split_tts_chunks(text, max_chars=TTS_CHUNK_MAX_CHARS):
+    cleaned = _clean_tts_text(text)
+    if not cleaned:
+        return []
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    chunks = []
+    current = ""
+    for sentence in sentences:
+        if len(sentence) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            words = sentence.split()
+            buf = ""
+            for w in words:
+                candidate = f"{buf} {w}".strip()
+                if len(candidate) <= max_chars:
+                    buf = candidate
+                else:
+                    if buf:
+                        chunks.append(buf)
+                    buf = w
+            if buf:
+                current = buf
+            continue
+        candidate = f"{current} {sentence}".strip()
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = sentence
+    if current:
+        chunks.append(current)
+    return chunks
+
+def _concat_mp3_files(part_paths, output_path):
+    if len(part_paths) == 1:
+        os.replace(part_paths[0], output_path)
+        return
+    concat_file = f"{os.path.splitext(output_path)[0]}_concat.txt"
+    try:
+        with open(concat_file, "w", encoding="utf-8") as f:
+            for p in part_paths:
+                safe_path = os.path.abspath(p).replace("\\", "/").replace("'", "'\\''")
+                f.write(f"file '{safe_path}'\n")
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_file,
+                    "-ar", "24000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k", output_path
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+        except subprocess.CalledProcessError:
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_file, "-c", "copy", output_path],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+    finally:
+        if os.path.exists(concat_file):
+            os.remove(concat_file)
+
+def _cleanup_files(paths):
+    for p in paths:
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
 async def generate_voiceover(text, output_path="voice.mp3", rate="+2%"):
-    communicate = edge_tts.Communicate(text, VOICE, rate=rate)
-    await communicate.save(output_path)
+    chunks = _split_tts_chunks(text, max_chars=TTS_CHUNK_MAX_CHARS)
+    if not chunks:
+        raise ValueError("Cannot generate voiceover from empty script text.")
+
+    stem = os.path.splitext(os.path.basename(output_path))[0]
+    last_error = None
+
+    for v_idx, voice in enumerate(VOICE_FALLBACKS):
+        part_paths = []
+        voice_failed = False
+        for c_idx, chunk in enumerate(chunks):
+            part_path = f"{stem}_part_{c_idx}.mp3"
+            chunk_ok = False
+            for attempt in range(1, TTS_CHUNK_RETRIES + 1):
+                try:
+                    if os.path.exists(part_path):
+                        os.remove(part_path)
+                    communicate = edge_tts.Communicate(chunk, voice, rate=rate)
+                    await communicate.save(part_path)
+                    if os.path.exists(part_path) and os.path.getsize(part_path) > 0:
+                        chunk_ok = True
+                        break
+                    raise RuntimeError("edge-tts produced an empty audio file.")
+                except Exception as e:
+                    last_error = e
+                    _cleanup_files([part_path])
+                    print(
+                        f"TTS {voice} chunk {c_idx + 1}/{len(chunks)} attempt {attempt}/{TTS_CHUNK_RETRIES} failed: {e}"
+                    )
+                    if attempt < TTS_CHUNK_RETRIES:
+                        await asyncio.sleep(4 * attempt)
+            if not chunk_ok:
+                voice_failed = True
+                break
+            part_paths.append(part_path)
+            if c_idx < len(chunks) - 1:
+                await asyncio.sleep(TTS_CHUNK_DELAY)
+
+        if not voice_failed and len(part_paths) == len(chunks):
+            try:
+                _concat_mp3_files(part_paths, output_path)
+                if not (os.path.exists(output_path) and os.path.getsize(output_path) > 0):
+                    raise RuntimeError("Concatenated voiceover file is missing or empty.")
+                print(f"Voiceover generated with {voice} ({len(chunks)} chunk(s)).")
+                return
+            finally:
+                _cleanup_files(part_paths)
+        else:
+            _cleanup_files(part_paths)
+            if v_idx < len(VOICE_FALLBACKS) - 1:
+                print(f"Switching TTS voice from {voice} to {VOICE_FALLBACKS[v_idx + 1]}...")
+                await asyncio.sleep(3)
+
+    # Optional last-resort backup if gTTS is installed in requirements.txt
+    try:
+        from gtts import gTTS
+        print("All Edge TTS voices failed; falling back to gTTS backup voice...")
+        clean_full = _clean_tts_text(text)
+        gTTS(text=clean_full, lang="en", tld="com").save(output_path)
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            print("Voiceover generated with gTTS backup.")
+            return
+    except ImportError:
+        print("Tip: Add 'gTTS' to requirements.txt if Microsoft Edge TTS keeps throttling GitHub runner IPs.")
+    except Exception as gtts_err:
+        last_error = gtts_err
+        print(f"gTTS fallback also failed: {gtts_err}")
+
+    raise RuntimeError(f"Voiceover generation failed across all Edge TTS voices. Last error: {last_error}")
+
 
 def get_font(size, bold=False):
     path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
