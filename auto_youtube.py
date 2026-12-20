@@ -1,4 +1,4 @@
-# auto_youtube.py - Long-form YouTube automation: Motion Graphics + Pollinations AI + Trends + Fallbacks
+# auto_youtube.py - Long-form YouTube automation: Alternating EN/HI + Motion Graphics + Pollinations AI + Trends + Fallbacks
 import os
 import re
 import html
@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 import edge_tts
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance, features
 from google import genai
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -27,6 +27,11 @@ HISTORY_FILE = "used_topics.json"
 # Long-form only (auto_shorts.py handles Shorts separately)
 UPLOAD_LONG_VIDEO = True
 UPLOAD_SHORT = False
+
+# Alternating language schedule (uses len(used_topics) % len(ALTERNATE_LANGUAGES))
+# ["en", "hi"] -> English, Hindi, English, Hindi...
+# (Change to ["en", "en", "hi"] if you ever want 2 English videos per 1 Hindi video)
+ALTERNATE_LANGUAGES = ["en", "hi"]
 
 # Live trend settings (uses optional YT_API_KEY secret; falls back to evergreen if unset)
 USE_TRENDS_RATIO = 0.75   # 75% trending angles, 25% evergreen topics
@@ -53,12 +58,33 @@ HIGH_RPM_CATEGORIES = [
     ("PRODUCTIVITY", "High-income skills, career growth hacks, and time-management systems for professionals")
 ]
 
-TRENDING_QUERIES = {
+BADGE_HI = {
+    "AI & TECH": "AI और टेक",
+    "FINANCE": "फाइनेंस",
+    "INVESTING": "निवेश",
+    "BUSINESS": "बिजनेस",
+    "PRODUCTIVITY": "प्रोडक्टिविटी",
+}
+
+UI_LABELS = {
+    "en": {"key_takeaway": "KEY TAKEAWAY", "highlight": "HIGHLIGHT", "section": "SECTION", "of": "OF", "key_stat": "KEY STAT", "step": "STEP"},
+    "hi": {"key_takeaway": "मुख्य बिंदु", "highlight": "मुख्य", "section": "भाग", "of": "/", "key_stat": "अहम आंकड़ा", "step": "चरण"},
+}
+
+TRENDING_QUERIES_EN = {
     "AI & TECH": ["free AI tools", "AI automation workflow", "new AI app update", "ChatGPT Gemini tips"],
     "FINANCE": ["personal finance tips", "tax saving strategy", "credit score tips", "money saving rules"],
     "INVESTING": ["index fund investing", "dividend investing", "stock market beginner", "wealth building strategy"],
     "BUSINESS": ["AI side hustle", "online business ideas", "passive income ideas", "digital products business"],
     "PRODUCTIVITY": ["productivity system", "high income skills", "time management tips", "career growth strategy"]
+}
+
+TRENDING_QUERIES_HI = {
+    "AI & TECH": ["AI tools hindi", "free AI website hindi", "ChatGPT Gemini tips hindi", "AI se paise kamaye"],
+    "FINANCE": ["personal finance hindi", "tax saving tips hindi", "credit score hindi", "money management hindi"],
+    "INVESTING": ["share market hindi", "SIP mutual fund hindi", "stock market beginner hindi", "investing tips hindi"],
+    "BUSINESS": ["side hustle hindi", "online business ideas hindi", "passive income hindi", "AI business hindi"],
+    "PRODUCTIVITY": ["productivity tips hindi", "time management hindi", "high income skills hindi", "study focus tips hindi"]
 }
 
 DEFAULT_VISUAL_THEMES = {
@@ -89,12 +115,11 @@ DEFAULT_VISUAL_THEMES = {
     ]
 }
 
-VOICE_FALLBACKS = [
-    "en-US-AndrewNeural",
-    "en-US-GuyNeural",
-    "en-US-ChristopherNeural",
-    "en-US-BrianNeural",
-]
+VOICE_FALLBACKS_BY_LANG = {
+    "en": ["en-US-AndrewNeural", "en-US-GuyNeural", "en-US-ChristopherNeural", "en-US-BrianNeural"],
+    "hi": ["hi-IN-MadhurNeural", "hi-IN-SwaraNeural"],
+}
+VOICE_RATE_BY_LANG = {"en": "+2%", "hi": "+3%"}
 TTS_CHUNK_MAX_CHARS = 1200
 TTS_CHUNK_RETRIES = 2
 TTS_CHUNK_DELAY = 0.6
@@ -105,6 +130,8 @@ PALETTES = [
     {"bg1": (20, 18, 16), "bg2": (44, 34, 20), "panel": (28, 24, 20), "accent": (251, 191, 36), "accent2": (245, 158, 11), "hex": "0xfbbf24"},
     {"bg1": (18, 14, 32), "bg2": (40, 26, 68), "panel": (25, 19, 44), "accent": (167, 139, 250), "accent2": (139, 92, 246), "hex": "0xa78bfa"},
 ]
+
+DEVANAGARI_RUN_RE = re.compile(r"([\u0900-\u097f\u200c\u200d\u20b9]+(?:\s+[\u0900-\u097f\u200c\u200d\u20b9]+)*)")
 
 def load_used_topics():
     if os.path.exists(HISTORY_FILE):
@@ -120,23 +147,33 @@ def save_used_topic(title):
     topics = load_used_topics()
     topics.append(title)
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(topics, f, indent=2)
+        json.dump(topics, f, indent=2, ensure_ascii=False)
+
+def choose_next_language(used_topics):
+    if not ALTERNATE_LANGUAGES:
+        return "en"
+    return ALTERNATE_LANGUAGES[len(used_topics) % len(ALTERNATE_LANGUAGES)]
 
 def is_too_similar(candidate, used_titles):
-    stop = {"the", "and", "for", "with", "how", "what", "why", "your", "this", "that",
-            "from", "into", "free", "best", "top", "new", "tips", "guide", "you", "can"}
-    cand_words = set(re.findall(r"[a-z0-9]+", candidate.lower())) - stop
+    stop = {
+        "the", "and", "for", "with", "how", "what", "why", "your", "this", "that",
+        "from", "into", "free", "best", "top", "new", "tips", "guide", "you", "can",
+        "के", "का", "की", "में", "है", "हैं", "से", "को", "और", "पर", "यह", "वह",
+        "कैसे", "क्या", "क्यों", "एक", "भी", "करें", "लिए", "हो", "hindi", "mein",
+    }
+    tok_re = r"[\u0900-\u097f]+|[a-z0-9]+"
+    cand_words = set(re.findall(tok_re, candidate.lower())) - stop
     if not cand_words:
         return False
     for old in used_titles[-100:]:
-        old_words = set(re.findall(r"[a-z0-9]+", old.lower())) - stop
+        old_words = set(re.findall(tok_re, old.lower())) - stop
         if not old_words:
             continue
         if len(cand_words & old_words) / min(len(cand_words), len(old_words)) >= 0.7:
             return True
     return False
 
-def fetch_trending_titles(badge, used_titles, video_duration="medium"):
+def fetch_trending_titles(badge, used_titles, lang="en", video_duration="medium"):
     api_key = os.environ.get("YT_API_KEY", "").strip()
     if not api_key:
         print("YT_API_KEY not found - falling back to evergreen topic generation.")
@@ -145,18 +182,22 @@ def fetch_trending_titles(badge, used_titles, video_duration="medium"):
         print("Scheduled evergreen run (mixing evergreen with trends).")
         return [], None
 
-    query = random.choice(TRENDING_QUERIES[badge])
+    query_map = TRENDING_QUERIES_HI if lang == "hi" else TRENDING_QUERIES_EN
+    query = random.choice(query_map[badge])
     published_after = (datetime.now(timezone.utc) - timedelta(days=TREND_LOOKBACK_DAYS)).strftime("%Y-%m-%dT00:00:00Z")
     try:
         yt_public = build("youtube", "v3", developerKey=api_key)
-        search_resp = yt_public.search().list(
-            part="snippet", q=query, type="video", order="viewCount",
-            publishedAfter=published_after, relevanceLanguage="en",
-            videoDuration=video_duration, maxResults=12
-        ).execute()
+        kwargs = {
+            "part": "snippet", "q": query, "type": "video", "order": "viewCount",
+            "publishedAfter": published_after, "relevanceLanguage": lang,
+            "videoDuration": video_duration, "maxResults": 12,
+        }
+        if lang == "hi":
+            kwargs["regionCode"] = "IN"
+        search_resp = yt_public.search().list(**kwargs).execute()
         video_ids = [item["id"]["videoId"] for item in search_resp.get("items", []) if item.get("id", {}).get("videoId")]
         if not video_ids:
-            print(f"No recent trend hits for '{query}' - falling back to evergreen.")
+            print(f"No recent {lang.upper()} trend hits for '{query}' - falling back to evergreen.")
             return [], query
         stats_resp = yt_public.videos().list(part="snippet,statistics", id=",".join(video_ids)).execute()
         items = []
@@ -167,7 +208,7 @@ def fetch_trending_titles(badge, used_titles, video_duration="medium"):
                 items.append((views, title))
         items.sort(key=lambda x: x[0], reverse=True)
         top = [f"- {t} ({v:,} views)" for v, t in items[:8]]
-        print(f"Found {len(top)} live trending references for '{query}' ({badge}).")
+        print(f"Found {len(top)} live {lang.upper()} trending references for '{query}' ({badge}).")
         return top, query
     except Exception as e:
         print(f"Trend lookup skipped ({e}) - falling back to evergreen.")
@@ -240,13 +281,13 @@ def generate_json_with_fallback(client, prompt, required_keys, non_empty_key=Non
             time.sleep(RETRY_PASS_DELAY_SECONDS)
     raise RuntimeError(f"All Gemini fallback models failed after {RETRY_PASSES} passes. Last error: {last_error}")
 
-def generate_script_and_metadata(used_topics):
+def generate_script_and_metadata(used_topics, lang="en"):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     badge, category_desc = random.choice(HIGH_RPM_CATEGORIES)
     seed = random.randint(1000, 99999)
 
     avoid_list = "\n".join(f"- {t}" for t in used_topics[-100:]) if used_topics else "None yet."
-    trend_lines, trend_query = fetch_trending_titles(badge, used_topics, video_duration="medium")
+    trend_lines, trend_query = fetch_trending_titles(badge, used_topics, lang=lang, video_duration="medium")
 
     if trend_lines:
         trend_block = (
@@ -259,21 +300,43 @@ def generate_script_and_metadata(used_topics):
     else:
         trend_block = f"Invent a completely NEW, specific, evergreen high-search-volume YouTube explainer video topic in this category: {category_desc}."
 
+    if lang == "hi":
+        lang_rules = (
+            "LANGUAGE: Write 'title', 'thumb_text', 'description', and 'script' in natural, conversational HINDI "
+            "using Devanagari script (e.g., 'आज हम जानेंगे...'), as spoken by popular Indian finance and tech creators. "
+            "Keep familiar English acronyms and terms like AI, SIP, EMI, UPI, ETF, ROI, ChatGPT, and numbers like ₹50,000 or 10% naturally where appropriate. "
+            "Use Devanagari danda (।) or question mark (?) at the end of Hindi sentences. "
+            "Target Hindi-speaking viewers in India. Keep 'image_prompts' STRICTLY in ENGLISH for best image quality."
+        )
+        title_spec = "high-CTR Hindi SEO title in Devanagari under 65 characters (may include AI, SIP, etc.)"
+        thumb_spec = "2 to 4 punchy Hindi words in Devanagari (may include short acronyms like AI/SIP or ₹ numbers)"
+        desc_spec = "4-line Hindi YouTube description in Devanagari summarizing what viewers will learn, plus 5 relevant hashtags"
+        tags_spec = "list of 10 high-search-volume Hindi and Hinglish tags"
+        script_spec = "a 1,250-to-1,400-word spoken narration script in natural conversational Hindi (Devanagari script), plain text only. Start with a strong 15-second hook, break into clear numbered points with relatable Indian real-world examples (INR/₹ where relevant), and end with a subscribe call to action. End sentences with । or ? or !. No stage directions, no markdown, no bullet symbols."
+    else:
+        lang_rules = "LANGUAGE: Write in clear, natural global English targeting US/UK/Canada/India audiences."
+        title_spec = "high-CTR SEO title under 65 characters"
+        thumb_spec = "3 to 4 punchy ALL-CAPS words for the thumbnail"
+        desc_spec = "4-line YouTube description explaining what viewers will learn, plus 5 relevant hashtags"
+        tags_spec = "list of 10 high-search-volume tags"
+        script_spec = "a 1,350-word spoken narration script in plain text. Start with a strong 15-second hook, break into clear numbered points with practical real-world examples, and end with a call to subscribe. No stage directions, no markdown, no bullet symbols."
+
     prompt = f"""
     {trend_block}
     (Randomness seed: {seed})
 
+    {lang_rules}
+
     STRICT RULE - Do NOT repeat, reword, or closely overlap with any of these previously published video titles:
     {avoid_list}
 
-    Target a global English-speaking audience (US/UK/Canada/India) for an 8-to-9 minute video.
     Return ONLY valid JSON with these exact keys:
-    - "title": high-CTR SEO title under 65 characters
-    - "thumb_text": 3 to 4 punchy ALL-CAPS words for the thumbnail
-    - "description": 4-line YouTube description explaining what viewers will learn, plus 5 relevant hashtags
-    - "tags": list of 10 high-search-volume tags
-    - "image_prompts": list of 3 concise cinematic horizontal 16:9 image prompts (12 to 18 words each) representing distinct visual scenes for this topic. Describe moody dark-lit scenes, objects, workspaces, or abstract concepts with dramatic accent lighting. STRICTLY NO text, NO words, NO letters, NO numbers, NO watermarks, NO logos.
-    - "script": a 1,350-word spoken narration script in plain text. Start with a strong 15-second hook, break into clear numbered points with practical real-world examples, and end with a call to subscribe. No stage directions, no markdown, no bullet symbols.
+    - "title": {title_spec}
+    - "thumb_text": {thumb_spec}
+    - "description": {desc_spec}
+    - "tags": {tags_spec}
+    - "image_prompts": list of 3 concise cinematic horizontal 16:9 image prompts written strictly in ENGLISH (12 to 18 words each) representing distinct visual scenes for this topic. Describe moody dark-lit scenes, objects, workspaces, or abstract concepts with dramatic accent lighting. STRICTLY NO text, NO words, NO letters, NO numbers, NO watermarks, NO logos.
+    - "script": {script_spec}
     """
     data = generate_json_with_fallback(
         client, prompt,
@@ -281,6 +344,8 @@ def generate_script_and_metadata(used_topics):
         non_empty_key="script"
     )
     data["badge"] = badge
+    data["badge_display"] = BADGE_HI[badge] if lang == "hi" else badge
+    data["lang"] = lang
     return data
 
 # ---------------- Option 3: Pollinations Classic Free AI Images ----------------
@@ -303,7 +368,7 @@ class PollinationsFetcher:
                 time.sleep(wait_sec)
 
         clean_prompt = re.sub(r"[^a-zA-Z0-9 ,.-]+", " ", (prompt or "")).strip()[:220]
-        if not clean_prompt:
+        if len(clean_prompt) < 8:
             return None
         if "no text" not in clean_prompt.lower():
             clean_prompt += ", cinematic moody lighting, no text, no watermark"
@@ -361,7 +426,7 @@ def prepare_visual_prompts(meta):
     raw_list = meta.get("image_prompts")
     if isinstance(raw_list, list):
         for p in raw_list:
-            if isinstance(p, str) and len(p.strip()) >= 10:
+            if isinstance(p, str) and len(re.findall(r"[a-zA-Z]{3,}", p)) >= 3:
                 prompts.append(p.strip())
     for d in DEFAULT_VISUAL_THEMES.get(badge, DEFAULT_VISUAL_THEMES["AI & TECH"]):
         if len(prompts) >= POLLINATIONS_MAX_IMAGES:
@@ -369,7 +434,7 @@ def prepare_visual_prompts(meta):
         prompts.append(d)
     return prompts[:POLLINATIONS_MAX_IMAGES]
 
-# ---------------- TTS Voiceover with Chunking & Fallback ----------------
+# ---------------- TTS Voiceover with Chunking, Hindi & Fallback ----------------
 
 def _clean_tts_text(text):
     text = (text or "").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
@@ -379,11 +444,16 @@ def _clean_tts_text(text):
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
-def _split_tts_chunks(text, max_chars=TTS_CHUNK_MAX_CHARS):
+def _split_sentences(text):
     cleaned = _clean_tts_text(text)
     if not cleaned:
         return []
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    return [s.strip() for s in re.split(r"(?<=[.!?।॥])\s+", cleaned) if s.strip()]
+
+def _split_tts_chunks(text, max_chars=TTS_CHUNK_MAX_CHARS):
+    sentences = _split_sentences(text)
+    if not sentences:
+        return []
     chunks, current = [], ""
     for sentence in sentences:
         if len(sentence) > max_chars:
@@ -445,13 +515,15 @@ def _cleanup_files(paths):
             except OSError:
                 pass
 
-async def generate_voiceover(text, output_path="voice.mp3", rate="+2%"):
+async def generate_voiceover(text, output_path="voice.mp3", lang="en", rate=None):
     chunks = _split_tts_chunks(text, max_chars=TTS_CHUNK_MAX_CHARS)
     if not chunks:
         raise ValueError("Cannot generate voiceover from empty script text.")
+    voices = VOICE_FALLBACKS_BY_LANG.get(lang, VOICE_FALLBACKS_BY_LANG["en"])
+    use_rate = rate or VOICE_RATE_BY_LANG.get(lang, "+2%")
     stem = os.path.splitext(os.path.basename(output_path))[0]
     last_error = None
-    for v_idx, voice in enumerate(VOICE_FALLBACKS):
+    for v_idx, voice in enumerate(voices):
         part_paths, voice_failed = [], False
         for c_idx, chunk in enumerate(chunks):
             part_path = f"{stem}_part_{c_idx}.mp3"
@@ -460,7 +532,7 @@ async def generate_voiceover(text, output_path="voice.mp3", rate="+2%"):
                 try:
                     if os.path.exists(part_path):
                         os.remove(part_path)
-                    communicate = edge_tts.Communicate(chunk, voice, rate=rate)
+                    communicate = edge_tts.Communicate(chunk, voice, rate=use_rate)
                     await communicate.save(part_path)
                     if os.path.exists(part_path) and os.path.getsize(part_path) > 0:
                         chunk_ok = True
@@ -483,27 +555,28 @@ async def generate_voiceover(text, output_path="voice.mp3", rate="+2%"):
                 _concat_mp3_files(part_paths, output_path)
                 if not (os.path.exists(output_path) and os.path.getsize(output_path) > 0):
                     raise RuntimeError("Concatenated voiceover file is missing or empty.")
-                print(f"Voiceover generated with {voice} ({len(chunks)} chunk(s)).")
+                print(f"Voiceover generated ({lang.upper()}) with {voice} ({len(chunks)} chunk(s)).")
                 return
             finally:
                 _cleanup_files(part_paths)
         _cleanup_files(part_paths)
-        if v_idx < len(VOICE_FALLBACKS) - 1:
-            print(f"Switching TTS voice from {voice} to {VOICE_FALLBACKS[v_idx + 1]}...")
+        if v_idx < len(voices) - 1:
+            print(f"Switching TTS voice from {voice} to {voices[v_idx + 1]}...")
             await asyncio.sleep(3)
     try:
         from gtts import gTTS
-        print("All Edge TTS voices failed; falling back to gTTS backup voice...")
-        gTTS(text=_clean_tts_text(text), lang="en", tld="com").save(output_path)
+        print(f"All Edge TTS voices failed for {lang.upper()}; falling back to gTTS backup voice...")
+        tld = "co.in" if lang == "hi" else "com"
+        gTTS(text=_clean_tts_text(text), lang=lang, tld=tld).save(output_path)
         if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-            print("Voiceover generated with gTTS backup.")
+            print(f"Voiceover generated with gTTS backup ({lang}).")
             return
     except ImportError:
         print("Tip: Add 'gTTS' to requirements.txt if Microsoft Edge TTS keeps throttling GitHub runner IPs.")
     except Exception as gtts_err:
         last_error = gtts_err
         print(f"gTTS fallback also failed: {gtts_err}")
-    raise RuntimeError(f"Voiceover generation failed across all Edge TTS voices. Last error: {last_error}")
+    raise RuntimeError(f"Voiceover generation failed across all {lang.upper()} Edge TTS voices. Last error: {last_error}")
 
 def get_audio_duration(audio_path):
     try:
@@ -523,23 +596,130 @@ def get_audio_duration(audio_path):
     audio.close()
     return dur
 
-# ---------------- Option 1: Motion Graphics & Layout Helpers ----------------
+# ---------------- Mixed Latin + Devanagari Typography (HarfBuzz/raqm) ----------------
 
-def get_font(size, bold=False):
-    paths = (
-        ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+def _load_font_pair(size, bold=False):
+    latin_paths = (
+        ["/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
          "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]
         if bold else
-        ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ["/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
          "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
     )
-    for p in paths:
-        if os.path.exists(p):
-            try:
-                return ImageFont.truetype(p, size)
-            except Exception:
-                continue
-    return ImageFont.load_default()
+    deva_paths = (
+        ["/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+         "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+        if bold else
+        ["/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+         "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+    )
+    lat = next((ImageFont.truetype(p, size) for p in latin_paths if os.path.exists(p)), None) or ImageFont.load_default()
+    dev = next((ImageFont.truetype(p, size) for p in deva_paths if os.path.exists(p)), None) or lat
+    return lat, dev
+
+def check_hindi_font_support():
+    raqm_ok = features.check("raqm")
+    deva_ok = any(os.path.exists(p) for p in (
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+        "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+    ))
+    print(f"Hindi text rendering check -> raqm={raqm_ok}, devanagari_font={deva_ok}")
+    if not raqm_ok or not deva_ok:
+        print("Warning: Install 'fonts-noto-core' and 'libfribidi0' in workflow apt-get for proper Hindi shaping.")
+    return raqm_ok and deva_ok
+
+def _has_devanagari(text):
+    return bool(re.search(r"[\u0900-\u097f]", text or ""))
+
+def _split_script_runs(text):
+    parts, pos = [], 0
+    for m in DEVANAGARI_RUN_RE.finditer(text):
+        if m.start() > pos:
+            parts.append((False, text[pos:m.start()]))
+        parts.append((True, m.group(0)))
+        pos = m.end()
+    if pos < len(text):
+        parts.append((False, text[pos:]))
+    return parts
+
+def _measure_mixed_line(draw, text, lat_font, dev_font):
+    if not text:
+        return 0.0
+    total = 0.0
+    for is_dev, seg in _split_script_runs(text):
+        total += draw.textlength(seg, font=dev_font if is_dev else lat_font)
+    return total
+
+def _draw_mixed_line(draw, x, baseline_y, text, lat_font, dev_font, fill, stroke_width=0, stroke_fill=None):
+    cx = float(x)
+    for is_dev, seg in _split_script_runs(text):
+        fnt = dev_font if is_dev else lat_font
+        if stroke_width > 0 and stroke_fill is not None:
+            draw.text((cx, baseline_y), seg, font=fnt, fill=fill, anchor="ls",
+                      stroke_width=stroke_width, stroke_fill=stroke_fill)
+        else:
+            draw.text((cx, baseline_y), seg, font=fnt, fill=fill, anchor="ls")
+        cx += draw.textlength(seg, font=fnt)
+
+def _draw_mixed_pill_text(draw, x, y, text, size, fill, bold=True, align_center_x=None):
+    lat_f, dev_f = _load_font_pair(size, bold=bold)
+    w = _measure_mixed_line(draw, text, lat_f, dev_f)
+    lat_asc, _ = lat_f.getmetrics() if hasattr(lat_f, "getmetrics") else (size, 0)
+    dev_asc, _ = dev_f.getmetrics() if hasattr(dev_f, "getmetrics") else (size, 0)
+    asc = max(lat_asc, dev_asc) if _has_devanagari(text) else lat_asc
+    draw_x = (align_center_x - w / 2.0) if align_center_x is not None else x
+    _draw_mixed_line(draw, draw_x, y + asc, text, lat_f, dev_f, fill)
+    return w
+
+def _wrap_mixed_words(draw, text, max_w, lat_font, dev_font):
+    words = text.split()
+    if not words:
+        return [""]
+    lines, cur = [], ""
+    for w in words:
+        cand = f"{cur} {w}".strip()
+        if not cur or _measure_mixed_line(draw, cand, lat_font, dev_font) <= max_w:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+def fit_mixed_block(draw, text, max_w, max_h, start_size=46, min_size=22, bold=True):
+    is_hi = _has_devanagari(text)
+    line_mult = 1.48 if is_hi else 1.32
+    for size in range(start_size, min_size - 1, -2):
+        lat_f, dev_f = _load_font_pair(size, bold=bold)
+        lines = _wrap_mixed_words(draw, text, max_w, lat_f, dev_f)
+        line_h = int(size * line_mult)
+        max_lw = max((_measure_mixed_line(draw, ln, lat_f, dev_f) for ln in lines), default=0.0)
+        total_h = len(lines) * line_h
+        if max_lw <= max_w and total_h <= max_h:
+            return lat_f, dev_f, lines, line_h, size, max_lw, total_h
+    lat_f, dev_f = _load_font_pair(min_size, bold=bold)
+    lines = _wrap_mixed_words(draw, text, max_w, lat_f, dev_f)
+    line_h = int(min_size * line_mult)
+    max_lw = max((_measure_mixed_line(draw, ln, lat_f, dev_f) for ln in lines), default=0.0)
+    return lat_f, dev_f, lines, line_h, min_size, max_lw, len(lines) * line_h
+
+def draw_mixed_block(draw, x, top_y, lines, lat_f, dev_f, line_h, size, fill, shadow_rgba=None, shadow_offset=(0, 0)):
+    lat_asc, _ = lat_f.getmetrics() if hasattr(lat_f, "getmetrics") else (size, 0)
+    dev_asc, _ = dev_f.getmetrics() if hasattr(dev_f, "getmetrics") else (size, 0)
+    use_hi = any(_has_devanagari(ln) for ln in lines)
+    asc = max(lat_asc, dev_asc) if use_hi else lat_asc
+    for i, ln in enumerate(lines):
+        by = top_y + i * line_h + asc
+        if shadow_rgba is not None:
+            _draw_mixed_line(draw, x + shadow_offset[0], by + shadow_offset[1], ln, lat_f, dev_f, shadow_rgba)
+        _draw_mixed_line(draw, x, by, ln, lat_f, dev_f, fill)
+
+# ---------------- Option 1: Motion Graphics & Layout Helpers ----------------
 
 def cover_crop_resize(img, target_w, target_h, margin=POLLINATIONS_CROP_MARGIN):
     rgb = img.convert("RGB")
@@ -647,7 +827,7 @@ def draw_mini_infographic(img_rgba, box, palette, seed_idx=0):
 
 def extract_stat_badge(text):
     patterns = [
-        r"\$\d[\d,]*(?:\.\d+)?[KMBkmb]?",
+        r"[₹$]\d[\d,]*(?:\.\d+)?[KMBkmbLlCc]?",
         r"\d+(?:\.\d+)?%",
         r"\b\d{1,3}[xX]\b",
         r"\b\d+\s+(?:years?|months?|days?|hours?|minutes?|steps?|rules?|ways?|tools?|tips?)\b",
@@ -658,23 +838,7 @@ def extract_stat_badge(text):
             return m.group(0).strip().upper()
     return None
 
-def fit_wrapped_font(draw, text, max_w, max_h, start_size=46, min_size=24, bold=True):
-    for size in range(start_size, min_size - 1, -2):
-        font = get_font(size, bold=bold)
-        chars = max(12, int(max_w / (size * 0.56)))
-        wrapped = textwrap.fill(text, width=chars)
-        spacing = max(8, int(size * 0.34))
-        bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        if tw <= max_w and th <= max_h:
-            return font, wrapped, spacing, tw, th
-    font = get_font(min_size, bold=bold)
-    wrapped = textwrap.fill(text, width=max(16, int(max_w / (min_size * 0.55))))
-    spacing = max(6, int(min_size * 0.32))
-    bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
-    return font, wrapped, spacing, bbox[2] - bbox[0], bbox[3] - bbox[1]
-
-def create_thumbnail(thumb_text, badge, palette, ai_image_path=None, output_path="thumbnail.jpg"):
+def create_thumbnail(thumb_text, badge_display, palette, ai_image_path=None, output_path="thumbnail.jpg"):
     has_ai = bool(ai_image_path and os.path.exists(ai_image_path))
     bg = prepare_ai_bg(ai_image_path, VIDEO_W, VIDEO_H, palette, darken=0.22, left_scrim=True) if has_ai else create_mesh_gradient(VIDEO_W, VIDEO_H, palette, variant=0)
     canvas = bg.convert("RGBA")
@@ -683,32 +847,35 @@ def create_thumbnail(thumb_text, badge, palette, ai_image_path=None, output_path
     if not has_ai:
         draw_mini_infographic(canvas, (760, 150, 1190, 560), palette, seed_idx=2)
 
-    fb = get_font(30, bold=True)
-    bb = d.textbbox((0, 0), badge, font=fb)
-    draw_rounded_card(d, (68, 66, 68 + (bb[2] - bb[0]) + 56, 128), 31, (*palette["accent"], 255))
-    d.text((96, 80), badge, fill=(10, 15, 28, 255), font=fb)
+    lat_b, dev_b = _load_font_pair(30, bold=True)
+    pill_tw = _measure_mixed_line(d, badge_display, lat_b, dev_b)
+    draw_rounded_card(d, (68, 66, int(68 + pill_tw + 56), 128), 31, (*palette["accent"], 255))
+    _draw_mixed_pill_text(d, 96, 78, badge_display, 30, (10, 15, 28, 255), bold=True)
 
+    headline = thumb_text.strip()
+    if not _has_devanagari(headline):
+        headline = headline.upper()
     max_tw = 680 if has_ai else 640
-    fbig, wrapped, spacing, tw, th = fit_wrapped_font(d, thumb_text.upper().strip(), max_tw, 410, start_size=108, min_size=60, bold=True)
+    lat_f, dev_f, lines, line_h, sz, mw, th = fit_mixed_block(d, headline, max_tw, 410, start_size=102, min_size=54, bold=True)
     y_text = max(175, 395 - th // 2)
-    d.multiline_text((74, y_text + 8), wrapped, fill=(0, 0, 0, 195), font=fbig, spacing=spacing)
-    d.multiline_text((68, y_text), wrapped, fill=(255, 255, 255, 255), font=fbig, spacing=spacing)
+    draw_mixed_block(d, 68, y_text, lines, lat_f, dev_f, line_h, sz, (255, 255, 255, 255),
+                     shadow_rgba=(0, 0, 0, 195), shadow_offset=(6, 8))
     bar_y = min(635, y_text + th + 28)
     d.rounded_rectangle((68, bar_y, 290, bar_y + 12), radius=6, fill=(*palette["accent"], 255))
     canvas.convert("RGB").save(output_path, quality=95)
     return output_path
 
 def split_long_scenes(script):
-    clean = _clean_tts_text(script)
-    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
+    sents = _split_sentences(script)
     if not sents:
-        return [clean]
+        return [_clean_tts_text(script)]
     group_size = 2
     while math.ceil(len(sents) / group_size) > MAX_SCENES:
         group_size += 1
     return [" ".join(sents[i:i + group_size]).strip() for i in range(0, len(sents), group_size) if sents[i:i + group_size]]
 
-def render_long_scene_assets(idx, total, title, chunk, badge, palette, ai_images, scene_dir):
+def render_long_scene_assets(idx, total, title, chunk, badge_display, lang, palette, ai_images, scene_dir):
+    labels = UI_LABELS.get(lang, UI_LABELS["en"])
     has_ai = len(ai_images) > 0
     layouts = ["hero", "split", "spotlight"] if has_ai else ["spotlight", "split"]
     layout = layouts[idx % len(layouts)]
@@ -721,38 +888,41 @@ def render_long_scene_assets(idx, total, title, chunk, badge, palette, ai_images
 
     ov = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
-    f_badge, f_top, f_cnt = get_font(22, True), get_font(23, False), get_font(22, True)
-    bb = d.textbbox((0, 0), badge, font=f_badge)
-    draw_rounded_card(d, (48, 34, 48 + (bb[2] - bb[0]) + 40, 78), 22, (*palette["accent"], 240))
-    d.text((68, 44), badge, fill=(10, 15, 28, 255), font=f_badge)
 
-    short_title = title[:52] + ("..." if len(title) > 52 else "")
-    tb = d.textbbox((0, 0), short_title, font=f_top)
-    d.text((VIDEO_W - 48 - (tb[2] - tb[0]), 44), short_title, fill=(226, 232, 240, 210), font=f_top)
+    lat_b, dev_b = _load_font_pair(22, bold=True)
+    pill_tw = _measure_mixed_line(d, badge_display, lat_b, dev_b)
+    draw_rounded_card(d, (48, 34, int(48 + pill_tw + 40), 78), 22, (*palette["accent"], 240))
+    _draw_mixed_pill_text(d, 68, 44, badge_display, 22, (10, 15, 28, 255), bold=True)
+
+    short_title = title[:46] + ("..." if len(title) > 46 else "")
+    lat_t, dev_t = _load_font_pair(22, bold=False)
+    tw_top = _measure_mixed_line(d, short_title, lat_t, dev_t)
+    _draw_mixed_pill_text(d, VIDEO_W - 48 - tw_top, 44, short_title, 22, (226, 232, 240, 210), bold=False)
 
     stat = extract_stat_badge(chunk)
     num_lbl = f"{idx + 1:02d}"
     if layout == "hero":
-        draw_rounded_card(d, (48, 340, 860, 668), 26, (*palette["panel"], 214), (*palette["accent"], 130), width=3)
-        d.rounded_rectangle((48, 370, 58, 638), radius=5, fill=(*palette["accent"], 255))
+        draw_rounded_card(d, (48, 336, 870, 672), 26, (*palette["panel"], 214), (*palette["accent"], 130), width=3)
+        d.rounded_rectangle((48, 366, 58, 642), radius=5, fill=(*palette["accent"], 255))
         if stat:
-            fs = get_font(26, True)
-            sb = d.textbbox((0, 0), stat, font=fs)
-            draw_rounded_card(d, (88, 368, 88 + (sb[2] - sb[0]) + 36, 416), 24, (*palette["accent"], 255))
-            d.text((106, 378), stat, fill=(10, 15, 28, 255), font=fs)
-            y0, mh = 434, 205
+            lat_s, dev_s = _load_font_pair(25, bold=True)
+            sw = _measure_mixed_line(d, stat, lat_s, dev_s) + 36
+            draw_rounded_card(d, (88, 364, int(88 + sw), 412), 24, (*palette["accent"], 255))
+            _draw_mixed_pill_text(d, 106, 374, stat, 25, (10, 15, 28, 255), bold=True)
+            y0, mh = 428, 216
         else:
-            d.text((88, 370), f"KEY TAKEAWAY  •  {idx + 1:02d}/{total:02d}", fill=(*palette["accent"], 235), font=f_cnt)
-            y0, mh = 414, 225
-        fb, wrapped, spacing, tw, th = fit_wrapped_font(d, chunk, 730, mh, start_size=36, min_size=24, bold=True)
-        d.multiline_text((88, y0 + max(0, (mh - th) // 2)), wrapped, fill=(248, 250, 252, 255), font=fb, spacing=spacing)
+            hdr = f"{labels['key_takeaway']}  •  {idx + 1:02d}/{total:02d}"
+            _draw_mixed_pill_text(d, 88, 366, hdr, 22, (*palette["accent"], 235), bold=True)
+            y0, mh = 410, 234
+        lat_f, dev_f, lines, line_h, sz, mw, th = fit_mixed_block(d, chunk, 740, mh, start_size=34, min_size=22, bold=True)
+        draw_mixed_block(d, 88, y0 + max(0, (mh - th) // 2), lines, lat_f, dev_f, line_h, sz, (248, 250, 252, 255))
     elif layout == "split":
         draw_rounded_card(d, (48, 130, 672, 650), 28, (*palette["panel"], 220), (255, 255, 255, 36), width=2)
         d.rounded_rectangle((78, 166, 150, 174), radius=4, fill=(*palette["accent"], 255))
-        hdr = f"HIGHLIGHT: {stat}" if stat else f"SECTION {num_lbl} OF {total:02d}"
-        d.text((78, 188), hdr, fill=(*palette["accent"], 250), font=get_font(24, True))
-        fb, wrapped, spacing, tw, th = fit_wrapped_font(d, chunk, 548, 375, start_size=36, min_size=24, bold=False)
-        d.multiline_text((78, 240 + max(0, (375 - th) // 2)), wrapped, fill=(241, 245, 249, 255), font=fb, spacing=spacing)
+        hdr = f"{labels['highlight']}: {stat}" if stat else f"{labels['section']} {num_lbl} {labels['of']} {total:02d}"
+        _draw_mixed_pill_text(d, 78, 186, hdr, 24, (*palette["accent"], 250), bold=True)
+        lat_f, dev_f, lines, line_h, sz, mw, th = fit_mixed_block(d, chunk, 548, 375, start_size=34, min_size=22, bold=False)
+        draw_mixed_block(d, 78, 240 + max(0, (375 - th) // 2), lines, lat_f, dev_f, line_h, sz, (241, 245, 249, 255))
         rbox = (712, 130, 1232, 650)
         if ai_img:
             with Image.open(ai_img) as im:
@@ -770,15 +940,13 @@ def render_long_scene_assets(idx, total, title, chunk, badge, palette, ai_images
             d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(*palette["accent"], a), width=wd)
         d.ellipse((cx - 82, cy - 82, cx + 82, cy + 82), fill=(*palette["panel"], 235))
         anchor = stat if (stat and len(stat) <= 8) else num_lbl
-        fa = get_font(42 if len(anchor) >= 5 else 68, True)
-        ab = d.textbbox((0, 0), anchor, font=fa)
-        d.text((cx - (ab[2] - ab[0]) // 2, cy - (ab[3] - ab[1]) // 2 - 6), anchor, fill=(255, 255, 255, 255), font=fa)
-        sub = "KEY STAT" if anchor == stat else f"STEP {idx + 1}"
-        sb = d.textbbox((0, 0), sub, font=f_cnt)
-        d.text((cx - (sb[2] - sb[0]) // 2, cy + 156), sub, fill=(*palette["accent"], 240), font=f_cnt)
+        asz = 42 if len(anchor) >= 5 else 68
+        _draw_mixed_pill_text(d, 0, cy - int(asz * 0.52), anchor, asz, (255, 255, 255, 255), bold=True, align_center_x=cx)
+        sub = labels["key_stat"] if anchor == stat else f"{labels['step']} {idx + 1}"
+        _draw_mixed_pill_text(d, 0, cy + 156, sub, 22, (*palette["accent"], 240), bold=True, align_center_x=cx)
         draw_rounded_card(d, (410, 155, 1232, 625), 28, (*palette["panel"], 220), (*palette["accent"], 100), width=3)
-        fb, wrapped, spacing, tw, th = fit_wrapped_font(d, chunk, 730, 385, start_size=39, min_size=25, bold=True)
-        d.multiline_text((456, 198 + max(0, (385 - th) // 2)), wrapped, fill=(248, 250, 252, 255), font=fb, spacing=spacing)
+        lat_f, dev_f, lines, line_h, sz, mw, th = fit_mixed_block(d, chunk, 730, 385, start_size=36, min_size=23, bold=True)
+        draw_mixed_block(d, 456, 198 + max(0, (385 - th) // 2), lines, lat_f, dev_f, line_h, sz, (248, 250, 252, 255))
 
     ov.save(ov_path)
     return bg_path, ov_path
@@ -794,7 +962,7 @@ def build_zoompan_expr(cam_idx, frames):
         return f"zoompan=z='1.10':x='(iw-iw/zoom)*(on/{denom})':y='ih/2-(ih/zoom/2)':d={frames}:s={VIDEO_W}x{VIDEO_H}:fps={FPS}"
     return f"zoompan=z='1.10':x='(iw-iw/zoom)*(1-on/{denom})':y='ih/2-(ih/zoom/2)':d={frames}:s={VIDEO_W}x{VIDEO_H}:fps={FPS}"
 
-def render_long_video_ffmpeg(title, script, badge, palette, ai_images, audio_path, output_path="final_video.mp4"):
+def render_long_video_ffmpeg(title, script, badge_display, lang, palette, ai_images, audio_path, output_path="final_video.mp4"):
     chunks = split_long_scenes(script)
     total_dur = get_audio_duration(audio_path)
     total_chars = sum(max(len(c), 1) for c in chunks)
@@ -805,7 +973,7 @@ def render_long_video_ffmpeg(title, script, badge, palette, ai_images, audio_pat
         for i, chunk in enumerate(chunks):
             dur = max(0.5, total_dur - offset) if i == len(chunks) - 1 else total_dur * (max(len(chunk), 1) / total_chars)
             frames = max(12, int(round(dur * FPS)))
-            bg_path, ov_path = render_long_scene_assets(i, len(chunks), title, chunk, badge, palette, ai_images, scene_dir)
+            bg_path, ov_path = render_long_scene_assets(i, len(chunks), title, chunk, badge_display, lang, palette, ai_images, scene_dir)
             clip_path = os.path.join(scene_dir, f"clip_{i:03d}.mp4")
             temp_files.extend([bg_path, ov_path, clip_path])
 
@@ -866,15 +1034,22 @@ def build_youtube_client():
     )
     return build("youtube", "v3", credentials=creds)
 
-def upload_video(youtube, video_path, title, description, tags, thumb_path=None):
+def upload_video(youtube, video_path, title, description, tags, lang="en", thumb_path=None):
     body = {
-        "snippet": {"title": title[:100], "description": description, "tags": tags, "categoryId": "28"},
+        "snippet": {
+            "title": title[:100],
+            "description": description,
+            "tags": tags,
+            "categoryId": "28",
+            "defaultLanguage": lang,
+            "defaultAudioLanguage": lang,
+        },
         "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}
     }
     media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
     response = youtube.videos().insert(part="snippet,status", body=body, media_body=media).execute()
     video_id = response["id"]
-    print(f"Uploaded Video ID: {video_id}")
+    print(f"Uploaded Video ID ({lang.upper()}): {video_id}")
     if thumb_path:
         youtube.thumbnails().set(videoId=video_id, media_body=MediaFileUpload(thumb_path)).execute()
         print("Custom thumbnail uploaded successfully.")
@@ -882,8 +1057,13 @@ def upload_video(youtube, video_path, title, description, tags, thumb_path=None)
 
 if __name__ == "__main__":
     used_topics = load_used_topics()
+    lang = choose_next_language(used_topics)
+    print(f"Selected language for this long video (history count={len(used_topics)}): {'HINDI' if lang == 'hi' else 'ENGLISH'} ({lang})")
+    if lang == "hi":
+        check_hindi_font_support()
+
     palette = random.choice(PALETTES)
-    meta = generate_script_and_metadata(used_topics)
+    meta = generate_script_and_metadata(used_topics, lang=lang)
     youtube = build_youtube_client()
 
     if UPLOAD_LONG_VIDEO and meta.get("script"):
@@ -891,12 +1071,11 @@ if __name__ == "__main__":
         fetcher = PollinationsFetcher(enabled=ENABLE_POLLINATIONS, max_images=POLLINATIONS_MAX_IMAGES)
         visual_prompts = prepare_visual_prompts(meta)
 
-        # Fetch hero AI image BEFORE TTS so voiceover time overlaps the 45s cooldown
         hero_img = fetcher.fetch_image(visual_prompts[0], "ai_long_0.jpg", width=768, height=432)
         if hero_img:
             ai_images.append(hero_img)
 
-        asyncio.run(generate_voiceover(meta["script"], output_path="voice.mp3", rate="+2%"))
+        asyncio.run(generate_voiceover(meta["script"], output_path="voice.mp3", lang=lang))
 
         for i in range(1, len(visual_prompts)):
             if fetcher.disabled_reason:
@@ -905,11 +1084,14 @@ if __name__ == "__main__":
             if extra:
                 ai_images.append(extra)
 
-        print(f"Using {len(ai_images)} Pollinations AI image(s) + Option 1 motion graphics.")
-        thumb_file = create_thumbnail(meta["thumb_text"], meta["badge"], palette, ai_image_path=ai_images[0] if ai_images else None)
-        video_file, long_dur = render_long_video_ffmpeg(meta["title"], meta["script"], meta["badge"], palette, ai_images, "voice.mp3")
-        print(f"Long video rendered ({long_dur:.1f}s).")
-        upload_video(youtube, video_file, meta["title"], meta["description"], meta["tags"], thumb_path=thumb_file)
+        print(f"Using {len(ai_images)} Pollinations AI image(s) + Option 1 motion graphics ({lang.upper()}).")
+        thumb_file = create_thumbnail(meta["thumb_text"], meta["badge_display"], palette,
+                                      ai_image_path=ai_images[0] if ai_images else None)
+        video_file, long_dur = render_long_video_ffmpeg(
+            meta["title"], meta["script"], meta["badge_display"], lang, palette, ai_images, "voice.mp3"
+        )
+        print(f"Long video rendered ({long_dur:.1f}s, {lang.upper()}).")
+        upload_video(youtube, video_file, meta["title"], meta["description"], meta["tags"], lang=lang, thumb_path=thumb_file)
         _cleanup_files(ai_images)
         save_used_topic(meta["title"])
         print(f"Saved '{meta['title']}' to {HISTORY_FILE}")
